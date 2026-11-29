@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateStaging } from '../../dist/environment.js';
 
-const env = { NODE_ENV: 'staging', GCLOUD_PROJECT: 'control-seguridad-staging', FIREBASE_DATABASE_URL: 'https://control-seguridad-staging-default-rtdb.firebaseio.com/', QR_SECRET: 'qr', JWT_SECRET: 'jwt', ADMIN_SECRET: 'admin' };
+const env = { NODE_ENV: 'staging', GCLOUD_PROJECT: 'control-seguridad-staging', FIREBASE_DATABASE_URL: 'https://control-seguridad-staging-default-rtdb.firebaseio.com/', QR_SECRET: 'qr', JWT_SECRET: 'jwt' };
 const account = { project_id: 'control-seguridad-staging' };
 test('staging acepta exclusivamente su proyecto y secretos independientes', () => {
   assert.doesNotThrow(() => validateStaging(env, account));

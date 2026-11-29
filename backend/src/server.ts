@@ -28,10 +28,6 @@ const serviceAccountEnv = process.env.FIREBASE_SERVICE_ACCOUNT || process.env.SE
    Verificaciones de env / secret
    -------------------- */
 function ensureEnv() {
-  if (!process.env.ADMIN_SECRET) {
-    console.error("ADMIN_SECRET no configurado. Agrega en backend/.env");
-    process.exit(1);
-  }
   if (!process.env.JWT_SECRET) {
     console.error("JWT_SECRET no configurado. Agrega en backend/.env");
     process.exit(1);
@@ -45,7 +41,6 @@ function ensureEnv() {
 // Ejecutar comprobaciones iniciales
 ensureEnv();
 
-const ADMIN_SECRET = process.env.ADMIN_SECRET!;
 const JWT_SECRET = process.env.JWT_SECRET!;
 const JWT_EXP = process.env.JWT_EXP || "6h";
 
@@ -150,6 +145,17 @@ async function guardEnabled(id: string) {
     if (identity.disabled || mapping?.active === false) return false;
   }
   return true;
+}
+
+async function activeShiftForGuard(guardId: string) {
+  const shifts = (await db.ref('guardShifts').orderByChild('guardId').equalTo(guardId).get()).val() || {};
+  const active = Object.entries(shifts)
+    .filter(([, value]: [string, any]) => value?.guardId === guardId && value?.active !== false && !value?.endTimestamp)
+    .sort(([, a]: [string, any], [, b]: [string, any]) => Number(b?.startTimestamp || 0) - Number(a?.startTimestamp || 0))[0];
+  if (!active) {
+    return null;
+  }
+  return active[0];
 }
 
 /* --------------------
@@ -291,7 +297,7 @@ const QR_TTL_MS = Number.isFinite(configuredQrTtl) && configuredQrTtl >= 10_000 
   ? configuredQrTtl
   : 60 * 1000;
 
-type AccessType = "entry" | "exit";
+type AccessType = "entry";
 const ACCESS_COOLDOWN_MS = 15000;
 
 type DynamicQrPayload = {
@@ -731,13 +737,12 @@ app.post("/validate", async (req, res, next) => {
   try {
   if ((req as any).guard) {
     const guardId = (req as any).guard.id;
-    const shifts = (await db.ref('guardShifts').orderByChild('guardId').equalTo(guardId).get()).val() || {};
-    const onShift = Object.entries(shifts).find(([, value]: [string, any]) => value?.guardId === guardId && value?.active !== false && !value?.endTimestamp);
-    if (!onShift) {
+    const activeShiftId = await activeShiftForGuard(guardId);
+    if (!activeShiftId) {
       await logAccess({ request: req, authorized: false, reason: 'GUARD_NOT_ON_SHIFT', sessionId });
       return res.status(403).json({ ok: false, error: 'Debes iniciar tu turno antes de validar accesos.', reason: 'GUARD_NOT_ON_SHIFT' });
     }
-    (req as any).shiftId = onShift[0];
+    (req as any).shiftId = activeShiftId;
   }
 
   if (!rawToken) {
@@ -787,26 +792,33 @@ app.post("/validate", async (req, res, next) => {
       return res.status(404).json({ ok: false, error: "token not found", reason: "token not found" });
     }
 
-    const studentSnap = await db.ref(`students/${foundKey}`).get();
-    if (!studentSnap.exists()) {
-      await logAccess({ request: req, id: foundKey, studentUid: foundKey, authorized: false, reason: "user not found", sessionId, validationMode, qrVersion });
-      return res.status(404).json({ ok: false, error: "user not found", reason: "user not found" });
+    let studentVal: any = null;
+    let studentName: string | undefined;
+    let studentSede: string | undefined;
+    let studentTipo: string | undefined;
+    // La transacción dinámica ya obtiene y valida al estudiante de forma atómica.
+    // Evitar una lectura previa reduce un viaje completo a Firebase en cada escaneo.
+    if (!dynamicPayload) {
+      const studentSnap = await db.ref(`students/${foundKey}`).get();
+      if (!studentSnap.exists()) {
+        await logAccess({ request: req, id: foundKey, studentUid: foundKey, authorized: false, reason: "user not found", sessionId, validationMode, qrVersion });
+        return res.status(404).json({ ok: false, error: "user not found", reason: "user not found" });
+      }
+      studentVal = studentSnap.val();
+      if (studentVal.active === false) {
+        await logAccess({ request: req, id: foundKey, authorized: false, reason: 'user disabled', sessionId });
+        return res.status(403).json({ ok: false, error: 'Usuario desactivado' });
+      }
+      studentName = studentVal.name || null;
+      studentSede = studentVal.sede || studentVal.campus || null;
+      studentTipo = studentVal.tipoUsuario || studentVal.role || null;
     }
-
-    const studentVal = studentSnap.val();
-    if (studentVal.active === false) {
-      await logAccess({ request: req, id: foundKey, authorized: false, reason: 'user disabled', sessionId });
-      return res.status(403).json({ ok: false, error: 'Usuario desactivado' });
-    }
-    const studentName = studentVal.name || null;
-    const studentSede = studentVal.sede || studentVal.campus || null;
-    const studentTipo = studentVal.tipoUsuario || studentVal.role || null;
 
     // Successful dynamic access commits its nonce, presence and evidence together.
     if (dynamicPayload) {
       const actor = (req as any).portal || (req as any).guard || (req as any).admin;
       const result = await commitDynamicAccess(db, {
-        userId: foundKey, type: requestedType as 'entry' | 'exit' | 'auto', sessionId,
+        userId: foundKey, type: requestedType as 'entry' | 'auto', sessionId,
         eventId: db.ref('accessHistory').push().key!, cooldownMs: ACCESS_COOLDOWN_MS,
         nonce: dynamicPayload.nonce, issuedAt: dynamicPayload.iat, expiresAt: dynamicPayload.exp,
         audit: {
@@ -1665,7 +1677,6 @@ app.delete("/teachers/:id",requireFirebaseAdmin , async (req, res) => {
 app.get('/admins',requireFirebaseAdmin, async (req, res) => {
   try {
     // DEBUG: mostrar el header que vino en la petición
-    console.log('DEBUG /admins -> x-admin-secret header:', req.headers['x-admin-secret'] ? '[present]' : '[missing]');
 
     const snap = await db.ref('admins').get();
     const val = snap.val() || {};
@@ -1806,11 +1817,6 @@ app.post("/admin/guards/:id/reset-pin", requireFirebaseAdmin, async (req, res) =
     // Verificar que el guard exista
     const gSnap = await db.ref(`guards/${id}`).get();
     if (!gSnap.exists()) return res.status(404).json({ ok:false, error:"guard not found" });
-
-    const clientSecret = req.headers['x-admin-secret'];
-    if (!clientSecret || !safeCompareString(String(clientSecret), ADMIN_SECRET)) {
-        return res.status(401).json({ error: 'Unauthorized. Invalid admin secret.' });
-    }
 
     // Generar PIN temporal: 6 dígitos
     const tempPin = crypto.randomInt(100000, 1000000).toString();
@@ -2010,7 +2016,15 @@ app.post('/guards/create', requireFirebaseAdmin, async (req, res) => {
 });
 
 const frontendPath = path.resolve(__dirname, "../..", "frontend");
-app.get(["/admin.html", "/guard-login.html"], (_req, res) => res.redirect(302, "/portal.html"));
+app.get([
+  "/admin.html",
+  "/admin-login.html",
+  "/admin-register.html",
+  "/guard.html",
+  "/guard-login.html",
+  "/history.html",
+  "/user.html"
+], (_req, res) => res.redirect(302, "/portal.html"));
 // Serve static files (css, js, images, html)
 app.use(express.static(frontendPath, { index: false }));
 

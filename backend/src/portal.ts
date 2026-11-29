@@ -454,7 +454,7 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
       if (!shift) return res.status(403).json({ ok: false, error: 'Debes iniciar tu turno antes de registrar una excepcion.', reason: 'GUARD_NOT_ON_SHIFT' });
       const eventId = db.ref('accessHistory').push().key!;
       const result = await commitManualAccess(db, {
-        userId, visitor, type: type as 'entry' | 'exit' | 'auto', sessionId, eventId, reason,
+        userId, visitor, type: type as 'entry' | 'auto', sessionId, eventId, reason,
         audit: { validatedById: user.uid, validatedByName: user.name, validatedByRole: 'guard', guardId: user.id, shiftId: shift.id, validatorIp: req.ip || null, validatorUserAgent: req.headers['user-agent'] || null }
       });
       if (!result.ok) {

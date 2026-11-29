@@ -7,8 +7,7 @@ export function validateStaging(env: NodeJS.ProcessEnv, account: any) {
       env.FIREBASE_AUTH_EMULATOR_HOST || env.FIREBASE_DATABASE_EMULATOR_HOST) {
     throw new Error('Staging requires its isolated project, credentials and database URL.');
   }
-  if (!env.QR_SECRET || !env.JWT_SECRET || !env.ADMIN_SECRET ||
-      new Set([env.QR_SECRET, env.JWT_SECRET, env.ADMIN_SECRET]).size !== 3) {
-    throw new Error('Staging requires three independent secrets.');
+  if (!env.QR_SECRET || !env.JWT_SECRET || env.QR_SECRET === env.JWT_SECRET) {
+    throw new Error('Staging requires independent JWT and QR secrets.');
   }
 }

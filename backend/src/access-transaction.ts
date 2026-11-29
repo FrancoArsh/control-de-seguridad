@@ -4,7 +4,7 @@ import { withGuardOperation } from './guard-operation';
 type Root = Record<string, any>;
 export type AccessCommand = {
   userId: string;
-  type: 'entry' | 'exit' | 'auto';
+  type: 'entry' | 'auto';
   sessionId: string;
   eventId: string;
   cooldownMs: number;
@@ -14,7 +14,7 @@ export type AccessCommand = {
   audit: Record<string, any>;
 };
 export type AccessResult = { ok: false; reason: string } | {
-  ok: true; accessType: 'entry' | 'exit'; previousInside: boolean; newInside: boolean; name: string | null;
+  ok: true; accessType: 'entry'; previousInside: boolean; newInside: boolean; name: string | null;
 };
 
 // A pure reducer validates the supplied authorization snapshot and current presence.
@@ -41,7 +41,7 @@ export function applyDynamicAccess(current: Root, command: AccessCommand, now: n
     return reject('cooldown active');
   }
   const previousInside = state.inside === true;
-  if (command.type === 'exit') return reject('entry only');
+  if (command.type !== 'entry' && command.type !== 'auto') return reject('entry only');
   const accessType = 'entry';
   const newInside = true;
   const event = {
@@ -143,12 +143,10 @@ export async function flushPendingAccess(db: Database, userId: string, captured?
   };
   if (pending.nonceKey && pending.nonce) updates[`dynamicQrNonces/${pending.nonceKey}`] = pending.nonce;
   if (pending.adminAudit) updates[`adminAuditLog/${pending.eventId}`] = pending.adminAudit;
+  // Publica la evidencia y confirma la salida del outbox en una sola escritura.
+  // Si el proceso cae antes de esta actualización, la recuperación conserva el pendiente.
+  updates[`accessState/${userId}/_pendingAccess`] = null;
   await db.ref().update(updates);
-  await ref.child('_pendingAccess').transaction(current => {
-    if (current === null) return null;
-    if (current?.eventId === pending.eventId) return null;
-    return;
-  }, undefined, false);
 }
 
 export async function recoverPendingAccess(db: Database) {

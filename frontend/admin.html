@@ -309,8 +309,6 @@
 <script>
 /* ====== CONFIG: ajusta según tu entorno ====== */
 const BACKEND_URL = "http://localhost:3000";   // cambia si corresponde
-// admin secret se saca de localStorage si está; no debe hardcodearse en el cliente.
-let ADMIN_SECRET = localStorage.getItem('admin_secret') || "";
 /* ============================================ */
 
 window.addEventListener('load', () => {
@@ -345,7 +343,6 @@ async function adminFetch(path, opts = {}) {
   opts.headers = opts.headers || {};
   const idToken = localStorage.getItem('idToken') || '';
   if (idToken) opts.headers['Authorization'] = 'Bearer ' + idToken;
-  if (ADMIN_SECRET) opts.headers['x-admin-secret'] = ADMIN_SECRET;
   opts.headers['Accept'] = 'application/json';
   if (opts.body && typeof opts.body !== 'string') {
     opts.body = JSON.stringify(opts.body);
@@ -541,21 +538,11 @@ function selectGuard(g) {
 document.getElementById('btnResetPinLocal')?.addEventListener('click', async () => {
   if (!selectedGuard) { toast('Selecciona un guard primero','warning'); return; }
   if (!confirm(`Generar PIN para ${selectedGuard.id}? (se mostrará solo una vez)`)) return;
-  if (!ADMIN_SECRET) {
-    const typed = prompt('Ingresa ADMIN_SECRET para autorizar el reseteo de PIN:');
-    if (!typed) {
-      toast('Reset cancelado: falta ADMIN_SECRET', 'warning');
-      return;
-    }
-    ADMIN_SECRET = typed;
-    localStorage.setItem('admin_secret', ADMIN_SECRET);
-  }
-
   const btn = document.getElementById('btnResetPinLocal');
   btn.disabled = true;
 
   try {
-    // Usamos adminFetch para incluir Authorization + x-admin-secret automáticamente
+    // La autorización se realiza mediante la sesión administrativa verificada por el backend.
     const r = await adminFetch(`/admin/guards/${encodeURIComponent(selectedGuard.id)}/reset-pin`, {
       method: 'POST',
       body: {} // si quieres enviar nota, agrégala aquí: { note: '...' }

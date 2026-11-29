@@ -104,7 +104,6 @@ before(async () => {
       NODE_ENV: "test",
       ALLOW_LEGACY_STATIC_QR: 'true',
       PORT: String(port),
-      ADMIN_SECRET: "integration-admin-secret",
       JWT_SECRET: "integration-jwt-secret",
       QR_SECRET: "integration-qr-secret",
       FIREBASE_DATABASE_URL: databaseUrl,

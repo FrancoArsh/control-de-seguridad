@@ -5,7 +5,7 @@ import { flushPendingAccess, AccessPublicationPending } from './access-transacti
 export type ManualAccessCommand = {
   userId: string;
   visitor?: { name: string; rut: string };
-  type: 'entry' | 'exit' | 'auto';
+  type: 'entry' | 'auto';
   sessionId: string;
   eventId: string;
   reason: string;
@@ -14,7 +14,7 @@ export type ManualAccessCommand = {
 
 export type ManualAccessResult =
   | { ok: false; reason: string }
-  | { ok: true; accessType: 'entry' | 'exit'; previousInside: boolean; newInside: boolean; name: string | null };
+  | { ok: true; accessType: 'entry'; previousInside: boolean; newInside: boolean; name: string | null };
 
 export async function commitManualAccess(db: Database, command: ManualAccessCommand): Promise<ManualAccessResult> {
   return withGuardOperation(db, command.audit.guardId, 'manual-access', async () => {
@@ -45,7 +45,7 @@ export async function commitManualAccess(db: Database, command: ManualAccessComm
           return reject('GUARD_NOT_ON_SHIFT');
         }
         const previousInside = state.inside === true;
-        if (command.type === 'exit') return reject('entry only');
+        if (command.type !== 'entry' && command.type !== 'auto') return reject('entry only');
         if (Date.now() - Number(state.lastTimestamp || 0) < 15000) return reject('cooldown active');
         const accessType = 'entry';
         const newInside = true;
