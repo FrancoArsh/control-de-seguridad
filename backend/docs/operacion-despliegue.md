@@ -46,4 +46,4 @@ El repositorio deja preparada la configuración, pero no considera contratado un
 
 ## Dependencias
 
-`npm audit fix` eliminó la cadena vulnerable de `qs`. Permanecen vulnerabilidades moderadas transitivas de `uuid` en Firebase Admin; corregirlas requiere evaluar una actualización mayor de Firebase Admin y repetir compilación, integración y pruebas de staging. No se debe usar `npm audit fix --force` sin esa validación.
+La auditoría de producción se mantiene en cero vulnerabilidades con overrides controlados para `glob`, `minimatch`, `rimraf` y `websocket-driver`. Cada actualización debe conservar la repetición de la compilación, integración y pruebas de staging. No se debe usar `npm audit fix --force` sin esa validación.

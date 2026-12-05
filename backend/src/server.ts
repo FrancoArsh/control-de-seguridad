@@ -90,6 +90,7 @@ const db = getDatabase();
 const app = express();
 const NODE_ENV = process.env.NODE_ENV || "development";
 const IS_PRODUCTION = NODE_ENV === "production";
+app.disable("x-powered-by");
 const DEFAULT_ALLOWED_ORIGINS = ["http://localhost:3000", "http://localhost:5173", "http://127.0.0.1:3000"];
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "")
   .split(",")
@@ -101,7 +102,9 @@ app.use((_req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
-  res.setHeader("Permissions-Policy", "geolocation=(), microphone=()");
+  res.setHeader("Permissions-Policy", "camera=(self), geolocation=(), microphone=()");
+  res.setHeader("Content-Security-Policy", "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; img-src 'self' data: https://images.unsplash.com; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:");
+  if (IS_PRODUCTION) res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   next();
 });
 app.use(cors({
@@ -119,6 +122,7 @@ app.use(cors({
 
 async function requireGuard(req: Request, res: Response, next: NextFunction) {
   if ((req as any).portal) return (req as any).portal.role === 'guard' ? next() : res.status(403).json({ ok: false, error: 'Sin permisos' });
+  if (NODE_ENV !== 'test') return res.status(401).json({ ok: false, error: 'Inicia sesion en el portal.' });
   const auth = (req.headers["authorization"] || "") as string;
   const m = auth.match(/^Bearer\s+(.+)$/i);
   if (!m) return res.status(401).json({ ok: false, error: "no token" });
@@ -164,6 +168,7 @@ async function activeShiftForGuard(guardId: string) {
 
 async function requireFirebaseAdmin(req: Request, res: Response, next: NextFunction) {
   if ((req as any).portal) return (req as any).portal.role === 'admin' ? next() : res.status(403).json({ ok: false, error: 'Sin permisos' });
+  if (NODE_ENV !== 'test') return res.status(401).json({ ok: false, error: 'Inicia sesion en el portal.' });
   try {
     const authHeader = (req.headers['authorization'] || '') as string;
     const m = authHeader.match(/^Bearer\s+(.+)$/i);
@@ -195,6 +200,7 @@ async function requireFirebaseAdmin(req: Request, res: Response, next: NextFunct
 
 async function requireAdminOrGuard(req: Request, res: Response, next: NextFunction) {
   if ((req as any).portal) return ['admin', 'guard'].includes((req as any).portal.role) ? next() : res.status(403).json({ ok: false, error: 'Sin permisos' });
+  if (NODE_ENV !== 'test') return res.status(401).json({ ok: false, error: 'Inicia sesion en el portal.' });
   const authHeader = (req.headers["authorization"] || "") as string;
   const m = authHeader.match(/^Bearer\s+(.+)$/i);
   if (!m) return res.status(401).json({ ok: false, error: "no token" });
@@ -1316,6 +1322,7 @@ app.delete("/users/:id",requireFirebaseAdmin, async (req, res) => {
 // --- GUARD AUTH / LOGIN ---
 // --- GUARD AUTH / LOGIN (mejorado, reemplaza tu versión actual) ---
 app.post('/guard/login', async (req, res) => {
+  if (NODE_ENV !== 'test') return res.status(410).json({ ok: false, error: 'Use /portal/login.' });
   try {
     const guardId = String(req.body.guardId || req.body.id || '').trim();
     const pin = String(req.body.pin || '').trim();
@@ -2017,6 +2024,7 @@ app.post('/guards/create', requireFirebaseAdmin, async (req, res) => {
 
 const frontendPath = path.resolve(__dirname, "../..", "frontend");
 app.get([
+  "/index.html",
   "/admin.html",
   "/admin-login.html",
   "/admin-register.html",
@@ -2043,6 +2051,9 @@ app.get(/^\/(?!guard|admin|history|verify|validate|users|api).*/, (req, res) => 
    Inicio servidor
    -------------------- */
 const PORT = Number(process.env.PORT || 3000);
-app.listen(PORT, () => {
+const httpServer = app.listen(PORT, () => {
   console.log(`Servidor corriendo en puerto ${PORT}`);
 });
+httpServer.requestTimeout = 15_000;
+httpServer.headersTimeout = 20_000;
+httpServer.keepAliveTimeout = 5_000;

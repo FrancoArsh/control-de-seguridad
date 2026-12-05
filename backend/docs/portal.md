@@ -40,10 +40,10 @@ La entrada `/` presenta el portal con correo y contraseña. La sesión se guarda
 - Usuarios: disponible para administradores; permite alta, consulta, activación, desactivación y QR de estudiantes.
 - Reportes: exportación de la página visible del historial en CSV y, para administradores, también en PDF.
 
-La validación `POST /validate` requiere una sesión administrativa o una sesión de guardia con turno activo. El portal es la única entrada operativa y concentra autenticación, autorización y sesión.
+La validación `POST /validate` requiere una sesión administrativa o una sesión de guardia con turno activo. El portal es la única entrada operativa y concentra autenticación, autorización y sesión. Las rutas antiguas basadas en JWT, PIN y `localStorage` solo permanecen en el entorno de pruebas para conservar cobertura de regresión y se rechazan fuera de `NODE_ENV=test`.
 
 El alcance operativo registra únicamente entradas. Las solicitudes con `type: "exit"` se rechazan con el motivo `entry only` y no modifican presencia, historial ni asistencia. Los textos históricos que mencionen salidas corresponden a pruebas o registros anteriores y no representan una capacidad activa del prototipo.
 
 ## Riesgos de dependencias
 
-`npm audit --omit=dev` no identifica vulnerabilidades después de aplicar los overrides controlados de `glob`, `minimatch` y `rimraf`. Cada actualización debe conservar la repetición de la compilación y de la suite completa antes de un despliegue productivo.
+`npm audit --omit=dev` no identifica vulnerabilidades después de aplicar los overrides controlados de `glob`, `minimatch`, `rimraf` y `websocket-driver`. Cada actualización debe conservar la repetición de la compilación y de la suite completa antes de un despliegue productivo.
