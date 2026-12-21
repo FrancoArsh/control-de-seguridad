@@ -43,7 +43,7 @@ test('retry rechecks expiry, disabled person and closed shift without consuming 
     assert.equal(next.result.reason, reason); assert.equal(next.value, undefined);
   }
 });
-test('independent retry after cooldown can succeed and explicit exit is consistent', () => {
+test('independent retry after cooldown can succeed and explicit exit is rejected', () => {
   const first = applyDynamicAccess(initial(), command, 2000).value;
   const exit = { ...command, type: 'exit', eventId: 'exit', nonce: 'exit' };
   assert.equal(applyDynamicAccess(first, exit, 2100).value, undefined);
@@ -51,4 +51,12 @@ test('independent retry after cooldown can succeed and explicit exit is consiste
   assert.equal(next.result.reason, 'entry only');
   const repeated = applyDynamicAccess(first, { ...exit, type: 'auto' }, 4000);
   assert.equal(Object.keys(repeated.value.accessHistory).length, 2);
+});
+
+test('el ingreso manual bloquea solo durante la ventana, sin consumir el QR', () => {
+  const root = { ...initial(), accessState: { person: { lastTimestamp: 500, lastManualTimestamp: 2000 } } };
+  const before = structuredClone(root);
+  assert.equal(applyDynamicAccess(root, command, 2999).result.reason, 'cooldown active');
+  assert.deepEqual(root, before);
+  assert.equal(applyDynamicAccess(root, command, 3000).result.ok, true);
 });

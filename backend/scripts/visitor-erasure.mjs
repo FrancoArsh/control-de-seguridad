@@ -40,6 +40,14 @@ export async function eraseVisitor(app, root, id, apply) {
     updates["accessState/" + id] = null;
     counts.accessState++;
   }
+  // A matched RUT may be waiting for publication on a credential's queue.
+  // Remove only the matching manual payload. Never delete that member's QR state.
+  const pending = await root.child("accessState").orderByChild("_pendingAccess/event/id").equalTo(id).get();
+  pending.forEach(state => {
+    if (state.key === id || state.child("_pendingAccess/kind").val() !== "manual") return;
+    updates["accessState/" + state.key + "/_pendingAccess"] = null;
+    counts.accessState++;
+  });
   if (apply && Object.keys(updates).length) {
     const key = root.child("adminAuditLog").push().key;
     updates["adminAuditLog/" + key] = { action: "visitor_data.delete", timestamp: Date.now(), counts };

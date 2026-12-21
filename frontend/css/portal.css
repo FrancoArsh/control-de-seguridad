@@ -12,3 +12,43 @@
   #content{padding-left:max(16px,env(safe-area-inset-left));padding-right:max(16px,env(safe-area-inset-right))}.topbar{padding-left:max(16px,env(safe-area-inset-left));padding-right:max(16px,env(safe-area-inset-right))}aside{top:calc(76px + env(safe-area-inset-top));height:calc(100vh - 76px - env(safe-area-inset-top));height:calc(100dvh - 76px - env(safe-area-inset-top));max-width:calc(100% - 56px);padding-bottom:max(28px,env(safe-area-inset-bottom))}.topbar strong{min-width:0;font-size:14px}#menu{flex:none}.history-filter-panel{border-top:1px solid var(--line);border-bottom:1px solid var(--line)}.history-filter-panel>summary{display:list-item;font-weight:600;list-style-position:inside}.history-filter-panel>.filters{padding:12px 0 20px}#history-view>.table-scroll{display:none}.history-mobile{display:block;border-top:1px solid var(--line)}.history-item{border-bottom:1px solid var(--line);padding:0 4px}.history-item>summary{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 0;list-style:none}.history-item>summary::-webkit-details-marker{display:none}.history-item>summary::after{content:'+';flex:none;font-size:20px}.history-item[open]>summary::after{content:'−'}.history-item summary>span:first-child{min-width:0;flex:1}.history-item strong{display:block;font-size:15px;overflow-wrap:anywhere}.history-item time{display:block;font-size:12px;color:var(--muted);margin-top:6px}.history-item .badge{font-size:12px;flex:none}.history-item dl{display:grid;grid-template-columns:minmax(80px,1fr) minmax(0,2fr);gap:10px;margin:0;padding:0 0 18px;font-size:14px}.history-item dt{color:var(--muted)}.history-item dd{margin:0;overflow-wrap:anywhere}.direction-switch{width:100%}.direction-choice{flex:1}.scan-controls>#start-camera,.scan-controls>#stop-camera{flex:1}.shift-actions button{min-width:110px}.stat{flex-wrap:wrap}.stat strong{overflow-wrap:anywhere;max-width:100%}
 }
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+
+/* Operación de portería y búsqueda del padrón */
+.user-search, #user-form .filters { margin-bottom: 18px; }
+#user-role { width: 100%; max-width: 100%; }
+#user-count { margin: 0; align-self: center; color: var(--muted); }
+#history-reset { align-self: end; }
+#history-view .filters > div, #users-view .filters > div, #user-form .scan-controls > div { min-width: 0; }
+#exception-form { display: grid; gap: 8px; min-width: 0; }
+#exception-form label { margin: 6px 0 0; }
+#exception-form textarea { width: 100%; min-height: 76px; resize: vertical; padding: 12px;
+  font: inherit; border: 1px solid #aeb6be; border-radius: 4px; }
+#exception-status { margin: 0; overflow-wrap: anywhere; }
+#exception-form button:disabled { cursor: not-allowed; }
+#user-rows button { margin: 3px; }
+@media (min-width: 651px) and (max-width: 1050px) {
+  #users-view .filters, #history-view .filters { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+
+#history-view .badge { white-space: nowrap; }
+#history-rows td:first-child { white-space: nowrap; }
+#history-view th, #history-view td { padding: 14px 12px; }
+#history-view td:nth-child(2), #history-view td:nth-child(4) { min-width: 152px; }
+#history-view .subvalue { display: block; margin-top: 5px; }
+#history-view .table-scroll { margin-top: 12px; }
+#history-view .history-item .subvalue { color: #454d55; line-height: 1.35; }
+#guard-exception-panel > div { max-width: 52ch; }
+#guard-exception-panel form { flex: 1 1 24rem; max-width: 32rem; }
+@media (min-width: 1051px) {
+  #history-view .filters { grid-template-columns: 1.45fr 1fr 1fr 1fr; gap: 16px; }
+}
+@media (max-width: 850px) {
+  #guard-exception-panel { align-items: stretch; flex-direction: column; }
+  #guard-exception-panel form { flex: auto; max-width: none; }
+}
+#reset-dialog h2 { margin: 0 0 12px; }
+#reset-help, #reset-status { line-height: 1.45; margin: 0 0 16px; }
+#reset-status { color: #233b4d; margin: 0; }
+#reset-status:empty { display: none; }
+#reset-dialog input { width: 100%; min-width: 0; }
+#reset-dialog button { margin: 0; }

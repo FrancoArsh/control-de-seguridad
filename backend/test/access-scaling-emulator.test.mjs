@@ -42,9 +42,25 @@ test('isolated access transactions, durable recovery and bounded guard reports',
     assert.equal(await recoverPendingAccess(db), 1);
     assert.equal((await db.ref('accessState/b/_pendingAccess').get()).exists(), false);
     assert.ok((await commitDynamicAccess(guarded, command('b', 'again-b'))).ok);
+    failPublication = true;
+    await assert.rejects(commitDynamicAccess(guarded, command('b', 'newer')), AccessPublicationPending);
+    await assert.rejects(commitDynamicAccess(guarded, command('c', 'independent')), AccessPublicationPending);
+    failPublication = false;
     await flushPendingAccess(db, 'b', pending);
+    assert.equal((await db.ref('accessState/b/_pendingAccess/eventId').get()).val(), 'newer');
+    const selectiveFailure = { ref(path) {
+      if (path) return db.ref(path);
+      return { update(values) {
+        if (values['accessHistory/newer']) throw new Error('One event failed');
+        return db.ref().update(values);
+      } };
+    } };
+    await assert.rejects(recoverPendingAccess(selectiveFailure), /publicación: 1/);
+    assert.ok((await db.ref('accessHistory/independent').get()).exists());
+    assert.equal(await recoverPendingAccess(db), 1);
+    assert.ok((await db.ref('accessHistory/newer').get()).exists());
     assert.equal((await db.ref('accessState/b/inside').get()).val(), true, 'Old publication cannot regress presence');
-    assert.equal((await db.ref('accessHistory').get()).numChildren(), 5);
+    assert.equal((await db.ref('accessHistory').get()).numChildren(), 7);
     await db.ref('dynamicQrNonces/legacy').set({ expiresAt: Date.now() + 60000 });
     assert.equal((await commitDynamicAccess(guarded, command('a', 'legacy', 'exit'))).reason, 'qr already used');
     await db.ref('students/c/active').set(false);

@@ -5,10 +5,11 @@ export function csvCell(value) {
 }
 
 export function historyCsv(rows) {
-  const header = ['Fecha y hora', 'Persona', 'Identificador', 'Sede', 'Tipo', 'Movimiento', 'Resultado', 'Motivo', 'Validador'];
+  const header = ['Fecha y hora (UTC)', 'Persona', 'Identificador', 'Sede', 'Tipo', 'Método', 'Movimiento', 'Resultado', 'Motivo', 'Validador'];
   const data = rows.map(row => [
     Number.isFinite(row.timestamp) && row.timestamp > 0 ? new Date(row.timestamp).toISOString() : '',
-    row.name, row.id, row.sede, row.tipoUsuario, row.accessType,
+    row.name, row.id, row.sede, row.tipoUsuario, row.method || 'Sin registrar',
+    row.accessType === 'entry' ? 'Entrada' : row.accessType === 'exit' ? 'Salida' : 'Sin movimiento',
     row.authorized ? 'Autorizado' : 'Rechazado', row.reason, row.validatedBy
   ]);
   return '\ufeff' + [header, ...data].map(row => row.map(csvCell).join(',')).join('\r\n');

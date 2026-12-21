@@ -54,7 +54,7 @@ test('sparse filters keep a cursor and eventually reach old matching records', a
   assert.deepEqual(found.map(r => r.key), ['k000000']);
 });
 test('invalid ranges, filters and cursors are rejected', () => {
-  for (const input of [{ limit: '101' }, { limit: '0' }, { from: '10', to: '1' }, { outcome: 'maybe' }, { search: [] }, { cursor: 'bad' }]) {
+  for (const input of [{ limit: '101' }, { limit: '0' }, { from: '10', to: '1' }, { outcome: 'maybe' }, { mode: 'fake' }, { registry: 'fake' }, { search: [] }, { cursor: 'bad' }]) {
     assert.throws(() => parseHistoryQuery(input), HistoryInputError);
   }
 });
@@ -77,4 +77,22 @@ test('2025 events remain visible without modern fields or surviving profiles; ra
   assert.equal(page.data[0].validatedBy, 'Sin registrar');
   assert.equal(page.data[0].accessType, null);
   assert.equal(page.data[0].token, undefined);
+});
+
+test('registro por RUT, filtro por persona y prioridad del guardia asignado', async () => {
+  const base = { timestamp: 100, name: 'Ángela Muñoz', sede: 'Chillán', validatedByRole: 'guard',
+    guardId: 'g1', validatedById: 'actor', authorized: true, validationMode: 'manual' };
+  const db = database([
+    { ...base, key: 'a', rut: '12345678-5', tipoUsuario: 'En padrón · Docente' },
+    { ...base, key: 'b', rut: '11111111-1', tipoUsuario: 'Sin coincidencia en el padrón' },
+    { ...base, key: 'c', validationMode: 'dynamic', tipoUsuario: 'Estudiante' },
+    { ...base, key: 'd', rut: '22222222-2', tipoUsuario: 'Visitante' }
+  ]);
+  const matched = await readHistoryPage(db, admin, { search: '12.345.678-5', mode: 'manual', registry: 'matched' });
+  assert.deepEqual(matched.data.map(row => row.key), ['a']);
+  assert.equal(matched.data[0].method, 'Excepción manual');
+  assert.deepEqual((await readHistoryPage(db, admin, { registry: 'unmatched', sede: 'chillan', search: 'angela munoz' })).data.map(row => row.key), ['b']);
+  assert.deepEqual((await readHistoryPage(db, admin, { mode: 'qr' })).data.map(row => row.key), ['c']);
+  assert.equal((await readHistoryPage(db, admin, { role: 'guard' })).data.length, 0);
+  assert.equal((await readHistoryPage(db, { role: 'guard', id: 'g2', uid: 'actor' }, {})).data.length, 0);
 });

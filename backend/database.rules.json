@@ -2,11 +2,14 @@
   "rules": {
     ".read": false,
     ".write": false,
+    "students": { ".indexOn": ["rut"] },
+    "guards": { ".indexOn": ["rut"] },
+    "admins": { ".indexOn": ["rut"] },
     "accessHistory": {
       ".indexOn": ["timestamp", "id", "studentUid", "guardId", "shiftId"]
     },
     "accessState": {
-      ".indexOn": ["_pendingAccess/status"]
+      ".indexOn": ["_pendingAccess/status", "_pendingAccess/event/id"]
     },
     "adminAuditLog": {
       ".indexOn": ["timestamp", "actorId", "entityId"]

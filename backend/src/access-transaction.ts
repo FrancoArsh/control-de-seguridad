@@ -2,6 +2,18 @@ import type { Database } from 'firebase-admin/database';
 import { withGuardOperation } from './guard-operation';
 
 type Root = Record<string, any>;
+
+export const ACCESS_COOLDOWN_MS = 15_000;
+
+export function lastEntryAt(state: Root, student?: Root): number {
+  return Math.max(Number(state.lastTimestamp || 0), Number(state.lastManualTimestamp || 0),
+    Number(student?.lastAccessTimestamp || 0));
+}
+
+export function validDatabaseKey(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && Buffer.byteLength(value, 'utf8') <= 768 &&
+    !/[.#$\[\]/\u0000-\u001f\u007f]/.test(value);
+}
 export type AccessCommand = {
   userId: string;
   type: 'entry' | 'auto';
@@ -37,7 +49,7 @@ export function applyDynamicAccess(current: Root, command: AccessCommand, now: n
   }
   const state = current.accessState?.[command.userId] || {};
   if (state.accessDisabled === true) return reject('user disabled');
-  if (now - Math.max(Number(state.lastTimestamp || 0), Number(student.lastAccessTimestamp || 0)) < command.cooldownMs) {
+  if (now - lastEntryAt(state, student) < command.cooldownMs) {
     return reject('cooldown active');
   }
   const previousInside = state.inside === true;
@@ -81,15 +93,16 @@ async function commitPersonAccess(db: Database, command: AccessCommand): Promise
   ref.on('value', keepCached, () => {});
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
-      await flushPendingAccess(db, command.userId);
       const guardId = command.audit.guardId, shiftId = command.audit.shiftId;
-      const [student, guard, shift, legacyNonce] = await Promise.all([
+      const [stateSnapshot, student, guard, shift, legacyNonce] = await Promise.all([
+        ref.get(),
         db.ref(`students/${command.userId}`).get(),
         guardId ? db.ref(`guards/${guardId}`).get() : Promise.resolve(null),
         guardId && shiftId ? db.ref(`guardShifts/${shiftId}`).get() : Promise.resolve(null),
         db.ref(`dynamicQrNonces/${command.nonce}`).get()
       ]);
-      await ref.get();
+      const pending = stateSnapshot.child('_pendingAccess').val();
+      if (pending) await flushPendingAccess(db, command.userId, pending);
       // Guard lifecycle changes share the outer guard lock. Member revocation
       // shares this person's transaction through accessDisabled.
       const result = await ref.transaction(current => {
@@ -137,20 +150,28 @@ export async function flushPendingAccess(db: Database, userId: string, captured?
   const pending = captured || (await ref.child('_pendingAccess').get()).val();
   if (!pending) return;
   const event = pending.event;
+  // A RUT exception shares only the member's transaction, not their attendance record.
+  const attendanceId = pending.kind === 'manual' && validDatabaseKey(event.id) ? event.id : userId;
   const updates: Record<string, any> = {
     [`accessHistory/${pending.eventId}`]: event,
-    [`attendance/${event.sessionId}/${userId}/${pending.eventId}`]: pending.attendance
+    [`attendance/${event.sessionId}/${attendanceId}/${pending.eventId}`]: pending.attendance
   };
   if (pending.nonceKey && pending.nonce) updates[`dynamicQrNonces/${pending.nonceKey}`] = pending.nonce;
   if (pending.adminAudit) updates[`adminAuditLog/${pending.eventId}`] = pending.adminAudit;
-  // Publica la evidencia y confirma la salida del outbox en una sola escritura.
-  // Si el proceso cae antes de esta actualización, la recuperación conserva el pendiente.
-  updates[`accessState/${userId}/_pendingAccess`] = null;
   await db.ref().update(updates);
+  // A concurrent worker may already have acknowledged this event and queued
+  // a different one. A null first read must still perform a server-side CAS.
+  await ref.child('_pendingAccess').transaction(current =>
+    current === null || current.eventId === pending.eventId ? null : undefined, undefined, false);
 }
 
 export async function recoverPendingAccess(db: Database) {
   const snapshot = await db.ref('accessState').orderByChild('_pendingAccess/status').equalTo('pending').limitToFirst(50).get();
-  for (const id of Object.keys(snapshot.val() || {})) await flushPendingAccess(db, id);
+  let failures = 0;
+  for (const id of Object.keys(snapshot.val() || {})) {
+    try { await flushPendingAccess(db, id); }
+    catch { failures++; }
+  }
+  if (failures) throw new Error(`Eventos pendientes con error de publicación: ${failures}`);
   return snapshot.numChildren();
 }

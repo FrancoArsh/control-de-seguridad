@@ -12,11 +12,12 @@ backend/src/**
 !backend/src/**/*.ts
 !frontend/
 frontend/**
-!frontend/*.html
+!frontend/portal.html
 !frontend/css/
 frontend/css/**
-!frontend/css/*.css
+!frontend/css/portal.css
 !frontend/js/
 frontend/js/**
-!frontend/js/*.js
-!frontend/js/*.mjs
+!frontend/js/portal.js
+!frontend/js/html5-qrcode.min.js
+!frontend/js/report.mjs

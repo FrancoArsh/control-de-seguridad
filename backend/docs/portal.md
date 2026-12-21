@@ -1,6 +1,6 @@
 # Portal de Control de Seguridad
 
-La entrada `/` presenta el portal con correo y contraseña. La sesión se guarda en una cookie `HttpOnly`, `Secure` en producción y `SameSite=Strict`. El navegador no recibe el token de sesión ni las credenciales administrativas.
+La entrada `/` presenta el portal con correo y contraseña. Cada pestaña del portal identifica su sesión mediante `X-Portal-Tab`. La cookie usa `HttpOnly` y `SameSite=Strict`. En staging y producción se exige además `Secure` y se necesita HTTPS. El JavaScript del portal no puede leer el valor de la cookie.
 
 ## Configuración de Firebase Authentication
 
@@ -23,27 +23,62 @@ La entrada `/` presenta el portal con correo y contraseña. La sesión se guarda
 - `guard` busca el perfil en `guards/{id}`.
 - `member` busca el perfil en `students/{id}`.
 
-## Operacion de cuentas
+## Operación de cuentas
 
-- `POST /portal/password-reset` solicita el correo de recuperacion y siempre responde de forma generica para no revelar si una cuenta existe.
-- `GET /portal/users` permite al administrador consultar perfiles sin exponer hashes, PIN ni tokens estaticos.
-- `POST /portal/users` crea una cuenta Firebase y su perfil operativo; exige una contrasena inicial de al menos 12 caracteres.
-- `PATCH /portal/users/{uid}` activa o desactiva la cuenta en Firebase y en el perfil operativo.
-- Las sesiones se almacenan como hashes de cookies en `portalSessions`, expiran a las seis horas y se limpian periodicamente.
+- Administración puede listar y crear perfiles desde `/portal/users`. La contraseña inicial requiere al menos 12 caracteres. El RUT es obligatorio al registrar o editar un perfil. Se valida el dígito verificador y se controla la duplicidad entre perfiles. Los registros anteriores sin RUT siguen disponibles y se pueden localizar con el filtro «Sin RUT registrado».
+- El rol `member` agrupa estudiantes y docentes. El tipo de persona que figura en el historial es independiente de los permisos de la cuenta.
+- `PATCH /portal/users/{role}/{id}/profile` permite corregir nombre, RUT, sede y tipo. `PATCH /portal/users/{uid}` activa o desactiva el acceso. Al desactivar desde el portal se cambia la versión de sesión, de modo que las cookies anteriores siguen inválidas al reactivar.
+- Las sesiones duran hasta seis horas. El servidor conserva un resumen criptográfico de cada cookie y revisa la cuenta, el rol y el perfil. La recuperación en `/portal/password-reset` se realiza por correo mediante Firebase Authentication. La respuesta es genérica para cuentas inexistentes o deshabilitadas. El portal informa por separado los límites de solicitudes y los errores de servicio. Tras cambiar la contraseña se revisa la vigencia de las sesiones anteriores en la siguiente petición. El PIN quedó retirado del portal.
+- El filtro «Cuentas de demostración» se aplica inicialmente al administrador marcado para la demostración. Es un filtro visual. El administrador conserva sus permisos y puede consultar otros registros. No compartir la cuenta ni exhibir información de terceros.
+- Las rutas de escritura antiguas responden 410. Para editar perfiles se utiliza el portal. Los enlaces HTML anteriores redirigen a `/portal.html`.
+- La configuración de la nube se describe en [Despliegue en Render](defensa-render.md).
 
-## Vistas implementadas
+## Permisos del portal
 
-- Inicio: resumen según rol.
-- Escanear QR: disponible solo para guardias con turno activo.
-- Historial: administradores ven todos los eventos; guardias solo ven sus propias validaciones.
-- Mi código QR: disponible para miembros.
-- Usuarios: disponible para administradores; permite alta, consulta, activación, desactivación y QR de estudiantes.
-- Reportes: exportación de la página visible del historial en CSV y, para administradores, también en PDF.
+| Perfil | Operaciones |
+|---|---|
+| Estudiante o docente | Consultar la credencial personal y renovarla automáticamente. Sin acceso al historial. |
+| Guardia | Abrir y cerrar turno, registrar entradas por QR o excepción durante el turno y consultar y exportar sus propias validaciones. |
+| Administrador | Gestionar cuentas, consultar credenciales activas, revisar turnos y consultar y exportar el historial general. La validación en portería requiere perfil de guardia. |
 
-La validación `POST /validate` requiere una sesión administrativa o una sesión de guardia con turno activo. El portal es la única entrada operativa y concentra autenticación, autorización y sesión. Las rutas antiguas basadas en JWT, PIN y `localStorage` solo permanecen en el entorno de pruebas para conservar cobertura de regresión y se rechazan fuera de `NODE_ENV=test`.
+## Ingresos y excepciones
 
-El alcance operativo registra únicamente entradas. Las solicitudes con `type: "exit"` se rechazan con el motivo `entry only` y no modifican presencia, historial ni asistencia. Los textos históricos que mencionen salidas corresponden a pruebas o registros anteriores y no representan una capacidad activa del prototipo.
+`POST /validate` valida el QR en el servidor. `POST /portal/guard/exception` recibe nombre, RUT y motivo desde el formulario. Ambos requieren un guardia activo y en turno. El sistema registra entradas y rechaza solicitudes de salida. El historial conserva los movimientos antiguos. Los ingresos por sí solos no permiten calcular el aforo.
 
-## Riesgos de dependencias
+La excepción comprueba el dígito verificador y consulta los índices de `rut` en `students`, `guards` y `admins`. Se admiten variantes históricas con puntos, con o sin guion y con K mayúscula o minúscula. La coincidencia indica que el RUT figura en el padrón de la aplicación en ese momento. El guardia sigue siendo responsable de comprobar la identidad. Un perfil sin RUT puede aparecer como «Sin coincidencia en el padrón».
 
-`npm audit --omit=dev` no identifica vulnerabilidades después de aplicar los overrides controlados de `glob`, `minimatch`, `rimraf` y `websocket-driver`. Cada actualización debe conservar la repetición de la compilación y de la suite completa antes de un despliegue productivo.
+| Situación | Resultado |
+|---|---|
+| Un perfil activo con credencial | Se muestra el tipo del titular y se comparte la espera de 15 segundos con su QR en ambos sentidos. |
+| Se encuentra también otro rol activo | Se muestran los tipos encontrados. Los permisos de las cuentas se conservan. |
+| Visita sin coincidencia | Se guarda el nombre informado, el RUT, el motivo y quién autorizó. La espera se aplica al RUT. |
+| Solo existen perfiles deshabilitados | Se rechaza la excepción. |
+| Más de una credencial activa o consulta que alcanza el límite de tres perfiles por formato y colección | Se bloquea la excepción y se solicita revisión del padrón. |
+| Falla la consulta del padrón | El portal informa que no se pudo confirmar el ingreso. Se debe revisar el historial antes de repetir. |
+
+Cuando hay una credencial activa única, los dos métodos usan la misma transacción en `accessState/{id}`. `lastManualTimestamp` controla la espera sin atribuir el uso del QR al titular. Una lectura bloqueada por la espera no consume el código. El identificador de la excepción y su asistencia siguen separados del identificador del titular. Cada persona diferente puede pasar de inmediato. El lector automático mantiene visible el resultado durante 1,5 segundos.
+
+Si falla la publicación del evento, el servidor conserva `_pendingAccess`. La recuperación usa el mismo identificador del evento y comprueba que siga pendiente antes de retirarlo. Una eliminación autorizada de visitas con los escritores detenidos contempla también las excepciones aún en cola. Se preservan la cuenta, el control de reutilización QR y el estado de los demás usuarios.
+
+## Historial y exportación
+
+`GET /portal/history` ordena los eventos del más reciente al más antiguo, entrega hasta 100 filas por página y examina hasta 1.000 movimientos por solicitud. Con filtros muy específicos puede haber una página sin resultados y un cursor para continuar. Para consultar registros antiguos se puede acotar el período por fecha.
+
+Los filtros incluyen nombre o RUT, sede, fecha, tipo de persona, resultado, método y coincidencia en el padrón. Las excepciones históricas sin clasificación se mantienen separadas en los indicadores de las últimas 24 horas. CSV y PDF exportan la página filtrada según el permiso del solicitante. No se incluye una columna de RUT. El texto libre y el identificador siguen siendo datos que requieren resguardo.
+
+## Verificación local
+
+Desde `backend`, con Node.js 22, dependencias instaladas, Firebase CLI y Java disponibles, se pueden ejecutar las siguientes comprobaciones.
+
+| Comando | Cobertura |
+|---|---|
+| `npm test` | Compilación y pruebas unitarias. |
+| `npm run emulator:test` | Integración con Auth y RTDB locales, concurrencia, historial, respaldo, restauración y eliminación. |
+| `npm run emulator:qr` | Cinco cuentas sintéticas, uso único, renovación y espera entre ingresos. |
+| `npm run emulator:portal` | Chromium contra la API y ambos emuladores, con capturas en `output/portal-rut`. |
+| `node test/history-browser.mjs` | Chromium, Firefox y WebKit en cinco tamaños con respuestas HTTP y cámara simuladas. |
+| `npm audit --omit=dev` | Revisión de avisos conocidos en las dependencias de ejecución. |
+
+Las pruebas de navegador utilizan Playwright y sus motores instalados. Si se usa una instalación externa, `PLAYWRIGHT_MODULES` apunta al directorio de módulos y `PLAYWRIGHT_BROWSERS_PATH` al de navegadores. La prueba de carga se activa para una ejecución de `npm run emulator:test` con `RUN_PEAK_TEST=1`, `PEAK_SAMPLE_MOVEMENTS=396` y `PEAK_SPEEDUP=60`. Simula una hora en un minuto y mide la respuesta HTTP local. La comprobación de la lectura física requiere una cámara y medición desde la presentación del QR hasta la decisión visible.
+
+La API en modo de prueba solo arranca con Auth y RTDB locales, proyecto y espacio de datos con prefijo `demo-`. Se limita a `127.0.0.1`. Los comandos de prueba crean datos desechables. Antes de desplegar se deben verificar los índices de `database.rules.json` en el ambiente de destino, incluidos `rut` y `_pendingAccess/event/id`, y confirmar la configuración HTTPS. La ejecución local no despliega reglas.

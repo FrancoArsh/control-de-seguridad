@@ -4,6 +4,19 @@ type Viewer = { uid: string; id: string; role: 'admin' | 'guard' | 'member' };
 type Cursor = { timestamp: number; key: string };
 export class HistoryInputError extends Error {}
 
+function searchable(value: string) {
+  return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+}
+
+export function registryStatus(row: any) {
+  if (row.validationMode !== 'manual' || !row.rut) return 'unknown';
+  if (['matched', 'unmatched'].includes(row.registryStatus)) return row.registryStatus;
+  // Read exceptions saved before registryStatus without reclassifying historical visits.
+  if (String(row.tipoUsuario || '').startsWith('En padrón · ')) return 'matched';
+  if (row.tipoUsuario === 'Sin coincidencia en el padrón') return 'unmatched';
+  return 'unknown';
+}
+
 export function parseHistoryQuery(query: Record<string, any>) {
   const scalar = (name: string, fallback = '') => {
     const value = query[name] ?? fallback;
@@ -20,6 +33,10 @@ export function parseHistoryQuery(query: Record<string, any>) {
   if (limit < 1 || limit > 100 || from > to) throw new HistoryInputError('Rango o limite no valido.');
   const outcome = scalar('outcome', 'all');
   if (!['all', 'yes', 'no'].includes(outcome)) throw new HistoryInputError('Resultado no valido.');
+  const mode = scalar('mode', 'all'), registry = scalar('registry', 'all');
+  if (!['all', 'manual', 'qr'].includes(mode) || !['all', 'matched', 'unmatched'].includes(registry)) {
+    throw new HistoryInputError('Método de ingreso o padrón inválido.');
+  }
   let cursor: Cursor | undefined;
   const encoded = scalar('cursor');
   if (encoded) {
@@ -29,14 +46,27 @@ export function parseHistoryQuery(query: Record<string, any>) {
           typeof cursor.key !== 'string' || !cursor.key || /[.#$\[\]/\u0000-\u001f\u007f]/.test(cursor.key)) throw new Error();
     } catch { throw new HistoryInputError('Cursor no valido.'); }
   }
-  return { limit, from, to, cursor, outcome, search: scalar('search').trim().toLowerCase(), sede: scalar('sede').trim().toLowerCase(), role: scalar('role').trim().toLowerCase() };
+  const search = searchable(scalar('search'));
+  const rut = /^[\d.k -]+$/.test(search) ? search.replace(/[.\s-]/g, '') : '';
+  return { limit, from, to, cursor, outcome, mode, registry, search, rut,
+    sede: searchable(scalar('sede')), role: searchable(scalar('role')) };
 }
 
-export async function readHistoryPage(db: Database, user: Viewer, query: Record<string, any>) {
+export async function readHistoryPage(db: Database, user: Viewer, query: Record<string, any>,
+    include?: (row: any) => boolean) {
   const filters = parseHistoryQuery(query);
   let cursor = filters.cursor, scanned = 0, exhausted = false;
   const data: any[] = [];
   const profiles = new Map<string, any>();
+  function inScope(row: any) {
+    if (!row || typeof row !== 'object' || (include && !include(row))) return false;
+    if (user.role === 'member' && String(row.studentUid || row.id || '') !== user.id) return false;
+    if (user.role === 'guard' && (row.guardId ? row.guardId !== user.id : row.validatedById !== user.uid)) return false;
+    if (filters.outcome !== 'all' && (row.authorized === true) !== (filters.outcome === 'yes')) return false;
+    if (filters.mode === 'manual' && row.validationMode !== 'manual') return false;
+    if (filters.mode === 'qr' && !['dynamic', 'static'].includes(row.validationMode)) return false;
+    return filters.registry === 'all' || registryStatus(row) === filters.registry;
+  }
   // Bound every request, including sparse filters, without dropping unvisited records.
   while (scanned < 1000 && data.length < filters.limit) {
     let request = db.ref('accessHistory').orderByChild('timestamp').startAt(filters.from);
@@ -50,10 +80,10 @@ export async function readHistoryPage(db: Database, user: Viewer, query: Record<
     if (!entries.length) { exhausted = true; break; }
     // Legacy events lack profile fields. Resolve distinct people in small parallel
     // batches instead of serializing hundreds of network round trips per page.
-    const missing = [...new Set(entries.filter(({ row }) => row && typeof row === 'object')
-      .filter(({ row }) => user.role === 'admin' || (user.role === 'member'
-        ? String(row.studentUid || row.id || '') === user.id : row.validatedById === user.uid || row.guardId === user.id))
-      .filter(({ row }) => !row.rut && (!row.name || !row.sede || !row.tipoUsuario))
+    const missing = [...new Set(entries.filter(({ row }) => inScope(row))
+      // Preserve original names and types when known. A modern record with
+      // a missing campus does not warrant three additional lookups.
+      .filter(({ row }) => !row.rut && (!row.name || !row.tipoUsuario || (!row.sede && !row.validationMode)))
       .map(({ row }) => String(row.studentUid || row.id || '')))]
       .filter(id => id && !/[.#$\[\]/\u0000-\u001f\u007f]/.test(id) && !profiles.has(id));
     for (let offset = 0; offset < missing.length; offset += 8) {
@@ -66,20 +96,22 @@ export async function readHistoryPage(db: Database, user: Viewer, query: Record<
       cursor = { timestamp: row.timestamp, key };
       scanned++;
       const id = String(row.studentUid || row.id || '');
-      if (user.role === 'member' && id !== user.id) continue;
-      if (user.role === 'guard' && row.validatedById !== user.uid && row.guardId !== user.id) continue;
-      if (filters.outcome !== 'all' && (row.authorized === true) !== (filters.outcome === 'yes')) continue;
+      if (!inScope(row)) continue;
       const person: any = profiles.get(id) || {};
       const item = {
-        key, id, rut: String(row.rut || ''), validationMode: row.validationMode || null, name: String(row.name || row.studentName || person.name || id || 'Sin identificar'),
+        key, id, registryStatus: registryStatus(row),
+        method: row.validationMode === 'manual' ? 'Excepción manual'
+          : row.validationMode === 'dynamic' ? 'QR dinámico' : row.validationMode === 'static' ? 'QR estático' : 'Sin registrar',
+        rut: String(row.rut || ''), validationMode: row.validationMode || null, name: String(row.name || row.studentName || person.name || id || 'Sin identificar'),
         timestamp: Number(row.timestamp), accessType: row.accessType || null,
         authorized: row.authorized === true, reason: String(row.reason || (row.authorized === true ? 'ok' : 'Sin motivo registrado')),
         sede: String(row.sede || row.campus || person.sede || person.campus || 'Sin sede'),
         tipoUsuario: String(row.tipoUsuario || row.role || person.tipoUsuario || person.role || 'Sin tipo'),
         validatedBy: String(row.validatedByName || row.validatedById || 'Sin registrar'), validatedByRole: String(row.validatedByRole || '')
       };
-      if (!`${item.name} ${id} ${item.rut}`.toLowerCase().includes(filters.search) || !item.sede.toLowerCase().includes(filters.sede) ||
-          !`${item.tipoUsuario} ${item.validatedByRole}`.toLowerCase().includes(filters.role)) continue;
+      const rutMatch = filters.rut && item.rut.replace(/[.\s-]/g, '').toLowerCase().includes(filters.rut);
+      if ((!rutMatch && !searchable(`${item.name} ${id} ${item.rut}`).includes(filters.search)) ||
+          !searchable(item.sede).includes(filters.sede) || !searchable(item.tipoUsuario).includes(filters.role)) continue;
       data.push(item);
       if (data.length === filters.limit) break;
     }

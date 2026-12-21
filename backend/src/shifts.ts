@@ -1,6 +1,17 @@
 import type { Database } from 'firebase-admin/database';
 import { withGuardOperation } from './guard-operation';
 
+// Only the database key identifies a shift, including migrated rows with stale IDs.
+export async function activeShiftForGuard(db: Database, guardId: string) {
+  const snapshot = await db.ref('guardShifts').orderByChild('guardId').equalTo(guardId).get();
+  let latest: { id: string; startTimestamp: number } | null = null;
+  for (const [id, shift] of Object.entries(snapshot.val() || {}) as [string, any][]) {
+    if (!shift || shift.guardId !== guardId || shift.active === false || shift.endTimestamp) continue;
+    if (!latest || Number(shift.startTimestamp || 0) > Number(latest.startTimestamp || 0)) latest = { ...shift, id };
+  }
+  return latest;
+}
+
 export async function endShift(db: Database, guardId: string, shiftId: string, actor: string, notes?: string) {
   return withGuardOperation(db, guardId, 'end-shift', () => endShiftLocked(db, guardId, shiftId, actor, notes));
 }
@@ -31,14 +42,11 @@ export async function startShift(db: Database, guardId: string, actor: string, n
 }
 
 async function startShiftLocked(db: Database, guardId: string, actor: string, notes: string) {
-  const ref = db.ref('guardShifts');
-  const id = ref.push().key!;
+  // startShift already holds the distributed guard lock. No need to read or
+  // rewrite the entire institution's shifts to enforce one open shift per guard.
+  if (await activeShiftForGuard(db, guardId)) return null;
+  const ref = db.ref('guardShifts').push();
   const shift = { guardId, createdBy: actor, startTimestamp: Date.now(), active: true, notes: notes.slice(0, 500) };
-  // One transaction covers both the uniqueness check and insertion, including legacy shifts.
-  const result = await ref.transaction(current => {
-    const shifts = current || {};
-    if (Object.values(shifts).some((s: any) => s.guardId === guardId && s.active !== false && !s.endTimestamp)) return;
-    return { ...shifts, [id]: shift };
-  });
-  return result.committed ? { id, ...shift } : null;
+  await ref.set(shift);
+  return { id: ref.key!, ...shift };
 }

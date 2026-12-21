@@ -7,8 +7,9 @@ backend/serviceAccount.staging.json
 backend/.env.staging
 .vscode/
 .DS_Store
-backend/serviceAccountKey.json
-.gitignore/
+.env.local
+.env.production
+.env.*.local
 backups/
 backend/backups/
 backend/.tmp/

@@ -30,7 +30,15 @@ export async function withGuardOperation<T>(db: Database, guardId: string, opera
 // every backend instance before recovering an orphaned lock, never just age it out.
 async function withRemoteGuardOperation<T>(db: Database, guardId: string, operation: string, work: () => Promise<T>): Promise<T> {
   if (!guardId || /[.#$\[\]/\u0000-\u001f\u007f]/.test(guardId)) throw new Error('Invalid guard identifier');
-  const ref = db.ref(`guardOperationLocks/${guardId}`);
+  return withRemoteLock(db, `guardOperationLocks/${guardId}`, operation, work);
+}
+
+export function withDirectoryOperation<T>(db: Database, work: () => Promise<T>) {
+  return withRemoteLock(db, 'directoryLocks/profiles', 'profile-write', work);
+}
+
+async function withRemoteLock<T>(db: Database, path: string, operation: string, work: () => Promise<T>): Promise<T> {
+  const ref = db.ref(path);
   const owner = randomUUID(), startedAt = Date.now();
   const listener = () => {};
   ref.on('value', listener, () => {});

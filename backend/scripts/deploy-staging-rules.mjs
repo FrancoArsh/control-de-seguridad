@@ -20,6 +20,10 @@ const desired = JSON.parse(await readFile(resolve('database.rules.json'), 'utf8'
 const baseRules = structuredClone(desired);
 desired.rules.privacyTestRuns = {
   '$run': {
+    students: desired.rules.students,
+    guards: desired.rules.guards,
+    admins: desired.rules.admins,
+    accessState: desired.rules.accessState,
     accessHistory: { '.indexOn': ['timestamp', 'id'] },
     adminAuditLog: { '.indexOn': ['entityId'] }
   }

@@ -16,3 +16,11 @@ test('CSV escapa comillas y neutraliza formulas', () => {
   assert.ok(historyCsv([{ timestamp: 1, name: 'Persona', authorized: false }]).includes('Rechazado'));
   assert.equal(historyCsv([]).split('\r\n').length, 1);
 });
+
+test('exportación de excepciones conserva el método y no incluye el RUT ni secretos', () => {
+  const csv = historyCsv([{ name: 'Ejemplo', timestamp: 1, accessType: 'entry', authorized: true,
+    method: 'Excepción manual', tipoUsuario: 'En padrón · Docente', rut: '12345678-5', token: 'secreto' }]);
+  assert.match(csv, /Excepción manual/);
+  assert.match(csv, /En padrón · Docente/);
+  assert.doesNotMatch(csv, /12345678-5|secreto/);
+});

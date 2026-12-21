@@ -10,11 +10,12 @@ Los QR dinámicos contienen una identidad, emisión, vencimiento y nonce firmado
 
 | Ruta | Propósito | Datos sensibles |
 |---|---|---|
-| `students/{id}` | Perfil y estado operativo | Nombre, sede, tipo |
-| `guards/{id}` | Perfil del guardia y vínculo Auth | Correo, hash de PIN |
+| `students/{id}` | Perfil y estado operativo | Nombre, RUT opcional, sede, tipo |
+| `guards/{id}` | Perfil del guardia y vínculo Auth | Correo, RUT opcional, hash de PIN heredado |
+| `admins/{id}` | Perfil administrativo | Nombre, correo, RUT opcional |
 | `portalProfiles/{uid}` | Rol y estado de la cuenta | UID |
-| `accessState/{id}` | Último ingreso y control de concurrencia | Estado y timestamps |
-| `accessHistory/{event}` | Auditoría de accesos | Persona, motivo, validador |
+| `accessState/{id}` | Control concurrente de QR y excepciones, publicación pendiente | Marcas temporales y datos del evento en espera |
+| `accessHistory/{event}` | Auditoría de accesos | Persona, RUT en excepciones, coincidencia en padrón, motivo, validador |
 | `guardShifts/{shift}` | Turnos | Guardia, inicio, término |
 | `dynamicQrNonces/{nonce}` | Anti-replay temporal | Vencimiento |
 
@@ -23,7 +24,8 @@ Los QR dinámicos contienen una identidad, emisión, vencimiento y nonce firmado
 | Amenaza | Control implementado | Evidencia |
 |---|---|---|
 | Reutilización de QR | Firma HMAC, expiración y nonce transaccional | Prueba de reutilización en `backend/test/integration.test.mjs` |
-| Doble acceso simultáneo | Transacción en `accessState` | `npm run emulator:test` |
+| Doble acceso simultáneo | Transacción compartida por QR y excepción con una credencial activa única, espera de 15 segundos | `test/manual-access-emulator.test.mjs` con dos guardias |
+| Perfil ambiguo | Bloqueo de la excepción y revisión administrativa | `test/integration.test.mjs` y `test/history-browser.mjs` |
 | Escalamiento de privilegios | Sesión y rol resueltos por backend | prueba de permisos |
 | Exposición de secretos | Variables fuera del repositorio y respaldos redactados | `.env.example`, backup |
 | Pérdida de trazabilidad | Auditoría con actor, hora, resultado y motivo | `accessHistory` |

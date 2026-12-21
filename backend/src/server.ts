@@ -12,10 +12,12 @@ import crypto from "crypto";
 import jwt, { SignOptions, Secret } from "jsonwebtoken";
 import bcrypt from "bcrypt";
 import { installPortal } from './portal';
-import { validateStaging } from './environment';
-import { startShift, endShift } from './shifts';
+import { validateStaging, validateServerIsolation } from './environment';
+import { registryStatus, readHistoryPage, HistoryInputError } from './history';
+import { eventsForShift } from './guard-report';
+import { startShift, endShift, activeShiftForGuard } from './shifts';
 import { GuardOperationBusy } from './guard-operation';
-import { commitDynamicAccess, AccessPublicationPending, recoverPendingAccess } from './access-transaction';
+import { ACCESS_COOLDOWN_MS, commitDynamicAccess, AccessPublicationPending, recoverPendingAccess, validDatabaseKey, lastEntryAt } from './access-transaction';
 
 dotenv.config({ path: process.env.ENV_FILE || ".env" });
 
@@ -32,6 +34,9 @@ function ensureEnv() {
     console.error("JWT_SECRET no configurado. Agrega en backend/.env");
     process.exit(1);
   }
+  if (process.env.NODE_ENV === 'production' && !process.env.FIREBASE_WEB_API_KEY?.trim()) {
+    throw new Error('Falta configurar Firebase Authentication para producción.');
+  }
   if (process.env.NODE_ENV === "production" && !process.env.QR_SECRET) {
     console.error("QR_SECRET es obligatorio en producción y debe ser distinto de JWT_SECRET.");
     process.exit(1);
@@ -40,6 +45,7 @@ function ensureEnv() {
 
 // Ejecutar comprobaciones iniciales
 ensureEnv();
+validateServerIsolation(process.env);
 
 const JWT_SECRET = process.env.JWT_SECRET!;
 const JWT_EXP = process.env.JWT_EXP || "6h";
@@ -52,37 +58,41 @@ const FIREBASE_DB_URL = process.env.FIREBASE_DATABASE_URL || "https://control-de
 
 let serviceAccount: any = null;
 const usingFirebaseEmulators = Boolean(process.env.FIREBASE_AUTH_EMULATOR_HOST || process.env.FIREBASE_DATABASE_EMULATOR_HOST);
-if (serviceAccountEnv) {
+if (serviceAccountEnv && !usingFirebaseEmulators) {
   try {
-    // En Railway pegaremos el contenido del JSON en esta variable
     serviceAccount = JSON.parse(serviceAccountEnv);
-    console.log("✅ [NUBE] Cargando credenciales desde variable de entorno.");
   } catch (e) {
     throw new Error('Invalid Firebase service account configuration');
   }
-} 
-// 2. Si no hay variable, buscamos el archivo (Tu PC Local)
-else if (!usingFirebaseEmulators) {
+} else if (!usingFirebaseEmulators) {
   const localPath = path.resolve(__dirname, "..", SERVICE_ACCOUNT_PATH);
   if (fs.existsSync(localPath)) {
     try {
       serviceAccount = JSON.parse(fs.readFileSync(localPath, "utf8"));
-      console.log("✅ [LOCAL] Cargando credenciales desde archivo local.");
     } catch (e) {
-      console.warn("⚠️ Error leyendo archivo local", e);
+      throw new Error('No se pudo leer la credencial de Firebase.');
     }
   }
 }
 
-// 3. Iniciamos Firebase
 validateStaging(process.env, serviceAccount);
+if (process.env.NODE_ENV === 'production') {
+  const project = process.env.GCLOUD_PROJECT || serviceAccount?.project_id;
+  if (!project || !serviceAccount || serviceAccount.project_id !== project ||
+      !process.env.FIREBASE_DATABASE_URL || new URL(FIREBASE_DB_URL).href !== `https://${project}-default-rtdb.firebaseio.com/` ||
+      (process.env.FIREBASE_PROJECT_ID && process.env.FIREBASE_PROJECT_ID !== project) ||
+      (process.env.GOOGLE_CLOUD_PROJECT && process.env.GOOGLE_CLOUD_PROJECT !== project)) {
+    throw new Error('La cuenta de servicio, el proyecto y la base de datos deben coincidir en producción.');
+  }
+}
 if (serviceAccount) {
   initializeApp({
     credential: cert(serviceAccount),
     databaseURL: FIREBASE_DB_URL,
   });
 } else {
-  console.warn("⚠️ ADVERTENCIA: Iniciando SIN credenciales Admin. Algunas funciones fallarán.");
+  if (usingFirebaseEmulators) console.log("Usando Firebase Emulator local para Auth y RTDB.");
+  else console.warn("⚠️ ADVERTENCIA: Iniciando SIN credenciales Admin. Algunas funciones fallarán.");
   initializeApp({ projectId: process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT, databaseURL: FIREBASE_DB_URL });
 }
 
@@ -91,28 +101,36 @@ const app = express();
 const NODE_ENV = process.env.NODE_ENV || "development";
 const IS_PRODUCTION = NODE_ENV === "production";
 app.disable("x-powered-by");
+// Only the Render ingress may supply the client hop for rate limits.
+if (IS_PRODUCTION && process.env.RENDER === 'true') app.set('trust proxy', 1);
 const DEFAULT_ALLOWED_ORIGINS = ["http://localhost:3000", "http://localhost:5173", "http://127.0.0.1:3000"];
-const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "")
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || process.env.RENDER_EXTERNAL_URL || "")
   .split(",")
   .map(origin => origin.trim())
   .filter(Boolean);
 
-app.use(express.json({ limit: "256kb" }));
 app.use((_req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("Permissions-Policy", "camera=(self), geolocation=(), microphone=()");
   res.setHeader("Content-Security-Policy", "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; img-src 'self' data: https://images.unsplash.com; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:");
-  if (IS_PRODUCTION) res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  if (IS_PRODUCTION || NODE_ENV === "staging") res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   next();
+});
+app.use(express.json({ limit: '256kb' }));
+app.use((error: any, _req: Request, res: Response, next: NextFunction) => {
+  if (error?.type === 'entity.parse.failed') return res.status(400).json({ ok: false, error: 'JSON inválido.' });
+  if (error?.type === 'entity.too.large') return res.status(413).json({ ok: false, error: 'La solicitud es demasiado grande.' });
+  return next(error);
 });
 app.use(cors({
   origin(origin, callback) {
-    if (!origin || !IS_PRODUCTION || DEFAULT_ALLOWED_ORIGINS.includes(origin) || ALLOWED_ORIGINS.includes(origin)) {
+    if (!origin || ALLOWED_ORIGINS.includes(origin) ||
+        ((!IS_PRODUCTION && NODE_ENV !== 'staging') && DEFAULT_ALLOWED_ORIGINS.includes(origin))) {
       return callback(null, true);
     }
-    return callback(new Error("CORS origin not allowed"));
+    return callback(null, false);
   }
 }));
 
@@ -149,17 +167,6 @@ async function guardEnabled(id: string) {
     if (identity.disabled || mapping?.active === false) return false;
   }
   return true;
-}
-
-async function activeShiftForGuard(guardId: string) {
-  const shifts = (await db.ref('guardShifts').orderByChild('guardId').equalTo(guardId).get()).val() || {};
-  const active = Object.entries(shifts)
-    .filter(([, value]: [string, any]) => value?.guardId === guardId && value?.active !== false && !value?.endTimestamp)
-    .sort(([, a]: [string, any], [, b]: [string, any]) => Number(b?.startTimestamp || 0) - Number(a?.startTimestamp || 0))[0];
-  if (!active) {
-    return null;
-  }
-  return active[0];
 }
 
 /* --------------------
@@ -217,24 +224,7 @@ async function requireAdminOrGuard(req: Request, res: Response, next: NextFuncti
     // Puede ser un token Firebase de administrador; se valida abajo.
   }
 
-  try {
-    const decoded = await getAuth().verifyIdToken(token, true);
-    const uid = decoded.uid;
-    const mapping = (await db.ref(`portalProfiles/${uid}`).get()).val();
-    if (mapping && (mapping.active === false || mapping.role !== 'admin')) return res.status(403).json({ ok: false, error: 'not admin' });
-    const snap = await db.ref(`admins/${mapping?.id || uid}`).get();
-    if (!snap.exists()) return res.status(403).json({ ok: false, error: "not admin" });
-    const profile = snap.val();
-    if (profile.role !== "admin" || profile.active === false) return res.status(403).json({ ok: false, error: "not admin role" });
-    (req as any).admin = { uid, name: profile.name || null, email: profile.email || null };
-    return next();
-  } catch (err: any) {
-    const code = err?.errorInfo?.code || "";
-    if (code === "auth/id-token-expired") {
-      return res.status(401).json({ ok: false, error: "id-token-expired" });
-    }
-    return res.status(401).json({ ok: false, error: "invalid token" });
-  }
+  return requireFirebaseAdmin(req, res, next);
 }
 
 function adminActor(req: Request) {
@@ -304,7 +294,6 @@ const QR_TTL_MS = Number.isFinite(configuredQrTtl) && configuredQrTtl >= 10_000 
   : 60 * 1000;
 
 type AccessType = "entry";
-const ACCESS_COOLDOWN_MS = 15000;
 
 type DynamicQrPayload = {
   v: 2;
@@ -352,11 +341,10 @@ function verifyDynamicQrToken(token: string): { ok: true; payload: DynamicQrPayl
       payload.v !== 2 ||
       payload.purpose !== "access" ||
       typeof payload.sub !== "string" ||
-      !payload.sub || /[.#$\[\]/]/.test(payload.sub) ||
+      !validDatabaseKey(payload.sub) ||
       payload.sub.length > 160 ||
       typeof payload.nonce !== "string" ||
       !/^[a-f0-9]{32}$/.test(payload.nonce) ||
-      payload.nonce.length < 16 ||
       !Number.isFinite(issuedAt) ||
       !Number.isFinite(expiresAt) ||
       expiresAt <= issuedAt
@@ -453,7 +441,7 @@ async function commitAccessTransition(userId: string, sessionId: string): Promis
     const state = current && typeof current === "object" ? current : {};
     const previousInside = state.inside === true;
 
-    if (now - Number(state.lastTimestamp || 0) < ACCESS_COOLDOWN_MS) {
+    if (now - lastEntryAt(state) < ACCESS_COOLDOWN_MS) {
       rejectedReason = "cooldown active";
       return;
     }
@@ -627,7 +615,7 @@ function clearGuardLoginFailures(req: Request, guardId: string) {
 
 installPortal(app, db, async id => {
   const dynamic = createDynamicQrToken(id);
-  return { token: dynamic.token, qrDataUrl: await genDynamicQrDataUrl(dynamic.token), expiresAt: dynamic.payload.exp };
+  return { token: dynamic.token, qrDataUrl: await genDynamicQrDataUrl(dynamic.token), expiresAt: dynamic.payload.exp, serverTime: Date.now() };
 }, async (id, token) => {
   const checked = verifyDynamicQrToken(token);
   if (!checked.ok) return { renew: true };
@@ -676,6 +664,9 @@ app.get("/admin/metrics", requireFirebaseAdmin, async (req, res) => {
     const identified = entries.filter((row: any) => typeof row.validatedById === 'string' && row.validatedById.trim());
     const decided = authorized24.length + rejected24.length;
     const manualOverrides24 = last24.filter((r: any) => r.validationMode === "manual" || r.reason === "manual_override");
+    const manualEntries = entries.filter((row: any) => row.validationMode === 'manual');
+    const matched = manualEntries.filter((row: any) => registryStatus(row) === 'matched').length;
+    const unmatched = manualEntries.filter((row: any) => registryStatus(row) === 'unmatched').length;
     const shiftsVal = shiftsSnap.val() || {};
     const shifts = Object.keys(shiftsVal).map(k => ({ id: k, ...(shiftsVal[k] || {}) }));
     const activeShifts = shifts.filter((s: any) => !s.endTimestamp && s.active !== false);
@@ -702,6 +693,10 @@ app.get("/admin/metrics", requireFirebaseAdmin, async (req, res) => {
         entriesWithValidator24h: identified.length,
         validatorCoverage24h: entries.length ? identified.length / entries.length : null,
         manualOverrides24h: manualOverrides24.length,
+        manualEntries24h: manualEntries.length,
+        manualMatched24h: matched,
+        manualUnmatched24h: unmatched,
+        manualUnclassified24h: manualEntries.length - matched - unmatched,
         peopleCurrentlyInside: null,
         activeGuardShifts: activeShifts.length,
         registeredUsers: Object.keys(usersVal).length,
@@ -732,18 +727,21 @@ app.get("/admin/audit-log", requireFirebaseAdmin, async (_req, res) => {
 
 // POST /validate
 app.post("/validate", async (req, res, next) => {
-  await requireAdminOrGuard(req, res, next);
+  await requireGuard(req, res, next);
   if (res.headersSent) await logAccess({ request: req, authorized: false, reason: 'validator not authorized' });
 }, async (req, res) => {
-  const rawToken = String(req.body?.qr || req.body?.qrToken || req.body?.token || "").trim();
-  const sessionId = String(req.body?.sessionId || "default").trim() || "default";
-  const requestedType = String(req.body?.type ?? "entry").trim().toLowerCase();
+  const suppliedToken = req.body?.qr ?? req.body?.qrToken ?? req.body?.token;
+  const rawToken = typeof suppliedToken === 'string' ? suppliedToken.trim() : '';
+  const sessionId = req.body?.sessionId === undefined ? 'default' :
+    typeof req.body.sessionId === 'string' ? req.body.sessionId.trim() : '';
+  const requestedType = req.body?.type === undefined ? 'entry' :
+    typeof req.body.type === 'string' ? req.body.type.trim().toLowerCase() : '';
   const now = Date.now();
 
   try {
   if ((req as any).guard) {
     const guardId = (req as any).guard.id;
-    const activeShiftId = await activeShiftForGuard(guardId);
+    const activeShiftId = (await activeShiftForGuard(db, guardId))?.id;
     if (!activeShiftId) {
       await logAccess({ request: req, authorized: false, reason: 'GUARD_NOT_ON_SHIFT', sessionId });
       return res.status(403).json({ ok: false, error: 'Debes iniciar tu turno antes de validar accesos.', reason: 'GUARD_NOT_ON_SHIFT' });
@@ -755,7 +753,7 @@ app.post("/validate", async (req, res, next) => {
     await logAccess({ request: req, authorized: false, reason: "token required", sessionId });
     return res.status(400).json({ ok: false, error: "token required" });
   }
-  if (!['entry', 'auto'].includes(requestedType) || !sessionId || /[.#$\[\]/]/.test(sessionId)) {
+  if (!['entry', 'auto'].includes(requestedType) || !validDatabaseKey(sessionId) || rawToken.length > 4096) {
     await logAccess({ request: req, authorized: false, reason: 'invalid access request' });
     return res.status(400).json({ ok: false, reason: 'invalid access request' });
   }
@@ -969,53 +967,14 @@ app.post("/verify", async (_req, res) => {
   });
 });
 
-// GET /history
-// GET /history (mejorado) -> soporta ?limit=50 & ?guardId=... & ?shiftId=...
-/* Deferred reporting endpoints will be added in the reporting stage.
-  try {
-    const rows = await loadFilteredHistory(req.query);
-    const header = ["fecha_hora", "persona", "identificador", "sede", "tipo_usuario", "movimiento", "resultado", "motivo", "validado_por", "rol_validador", "ip_validador"];
-    const body = rows.map((row: any) => [
-      new Date(Number(row.timestamp || 0)).toISOString(), row.studentName, row.id, row.sede, row.tipoUsuario,
-      row.accessType, row.authorized ? "autorizado" : "rechazado", row.reason, row.validatedByName || row.validatedById,
-      row.validatedByRole, row.validatorIp
-    ].map(csvCell).join(","));
-    await logAdminAction(req, { action: "report.access.csv", entityType: "access_history", metadata: { count: rows.length, filters: req.query } });
-    res.setHeader("Content-Type", "text/csv; charset=utf-8");
-    res.setHeader("Content-Disposition", 'attachment; filename="reporte-accesos.csv"');
-    return res.send("\ufeff" + [header.join(","), ...body].join("\n"));
-  } catch (err) {
-    console.error("GET /reports/access.csv error:", err);
-    return res.status(500).json({ ok: false, error: "No se pudo generar el reporte CSV." });
-  }
-  try {
-    const rows = await loadFilteredHistory(req.query);
-    await logAdminAction(req, { action: "report.access.pdf", entityType: "access_history", metadata: { count: rows.length, filters: req.query } });
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", 'attachment; filename="reporte-accesos.pdf"');
-    const document = new PDFDocument({ margin: 36, size: "A4" });
-    document.pipe(res);
-    document.fontSize(16).text("Reporte de control de accesos");
-    document.fontSize(9).text(`Generado: ${new Date().toLocaleString("es-CL")} | Registros: ${rows.length}`);
-    document.moveDown();
-    rows.forEach((row: any, index: number) => {
-      if (document.y > 760) document.addPage();
-      document.fontSize(8).text(`${index + 1}. ${new Date(Number(row.timestamp || 0)).toLocaleString("es-CL")} | ${row.studentName} (${row.id}) | ${row.sede} | ${row.tipoUsuario} | ${row.accessType || "-"} | ${row.authorized ? "AUTORIZADO" : "RECHAZADO"} | ${row.reason || "-"} | Valida: ${row.validatedByName || row.validatedById || "-"}`);
-    });
-    document.end();
-  } catch (err) {
-    console.error("GET /reports/access.pdf error:", err);
-    return res.status(500).json({ ok: false, error: "No se pudo generar el reporte PDF." });
-  }
-*/
-
+// Legacy history endpoint for administrative clients.
 app.get("/history", requireFirebaseAdmin, async (req: Request, res: Response) => {
   try {
     const limit = sanitizeLimit(req.query.limit, 200, 1000);
     const guardIdQ = String(req.query.guardId || "").trim();
     const shiftIdQ = String(req.query.shiftId || "").trim();
     // Cargamos accessHistory (limitar lectura es posible si la DB crece)
-    const ahSnap = await db.ref("accessHistory").orderByChild("timestamp").limitToLast(10000).get();
+    const ahSnap = await db.ref("accessHistory").orderByChild("timestamp").limitToLast(guardIdQ || shiftIdQ ? 10000 : limit).get();
     const ahVal = ahSnap.val() || {};
     let rows = Object.keys(ahVal).map(k => ({ key: k, ...ahVal[k] as any }));
 
@@ -1052,15 +1011,16 @@ app.get("/history", requireFirebaseAdmin, async (req: Request, res: Response) =>
 
     // Enriquecer registros (studentName, guard info, shift info) — opcional pero útil
     const enriched = await Promise.all(rows.map(async (r: any) => {
-      // studentName
-      if (r.id) {
+      for (const field of ['token', 'tokenId', 'tokenFingerprint', 'qr', 'qrToken', 'validatorIp', 'validatorUserAgent']) delete r[field];
+      if (r.name) r.studentName = r.name;
+      if (!r.studentName && validDatabaseKey(r.id)) {
         try {
           const s = await db.ref(`students/${r.id}`).get();
           if (s.exists()) r.studentName = s.val().name || null;
         } catch (_) { /* ignore */ }
       }
       // guardOverrideId -> agregar guardId/guardName
-      if (r.guardOverrideId) {
+      if (validDatabaseKey(r.guardOverrideId)) {
         try {
           const ga = await db.ref(`guardAuthorizations/${r.guardOverrideId}`).get();
           if (ga.exists()) {
@@ -1072,7 +1032,7 @@ app.get("/history", requireFirebaseAdmin, async (req: Request, res: Response) =>
         } catch (_) { /* ignore */ }
       }
       // shift info si existe shiftId
-      if (r.shiftId) {
+      if (validDatabaseKey(r.shiftId)) {
         try {
           const sSnap = await db.ref(`guardShifts/${r.shiftId}`).get();
           if (sSnap.exists()) r.shift = sSnap.val();
@@ -1090,37 +1050,15 @@ app.get("/history", requireFirebaseAdmin, async (req: Request, res: Response) =>
 
 
 // GET /user/:id
-app.get("/user/:id", requireAdminOrGuard, async (req, res) => {
+app.get("/user/:id", requireFirebaseAdmin, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
-    const id = String(req.params.id || "").trim();
-    if (!id) return res.status(400).json({ ok: false, error: "missing id" });
-
-    let name: string | null = null;
-    let role: string | null = null;
-    try {
-      const sSnap = await db.ref(`students/${id}`).get();
-      if (sSnap.exists()) {
-        const sVal = sSnap.val();
-        name = sVal.name || null;
-        role = sVal.role || null;
-      }
-    } catch (e) {
-      console.warn("user/:id -> error reading students:", e);
-    }
-
-    let token: string | null = null;
-    try {
-      const tSnap = await db.ref(`accessTokens/${id}`).get();
-      if (tSnap.exists()) {
-        token = String(tSnap.val().token || "");
-      } else {
-        const alt = await db.ref(`tokens/${id}`).get();
-        if (alt.exists()) token = String(alt.val().token || "");
-      }
-    } catch (e) {
-      console.warn("user/:id -> error reading tokens:", e);
-    }
-
+    const id = String(req.params.id || '').trim();
+    if (!validDatabaseKey(id) || id.length > 160) return res.status(400).json({ ok: false, error: 'Identificador inválido.' });
+    const student = (await db.ref(`students/${id}`).get()).val();
+    if (!student) return res.status(404).json({ ok: false, error: 'Persona no encontrada.' });
+    if (student.active === false) return res.status(403).json({ ok: false, error: 'Credencial desactivada.' });
+    const { name = null, role = null } = student;
     const dynamic = createDynamicQrToken(id);
     const qrDataUrl = await genDynamicQrDataUrl(dynamic.token);
 
@@ -1152,20 +1090,11 @@ app.get("/users", requireFirebaseAdmin, async (req, res) => {
     const studentsVal = studentsSnap.val() || {};
     const ids = Object.keys(studentsVal);
 
-    const users = await Promise.all(ids.map(async (id) => {
+    // Listing accounts must not issue a live credential for every person.
+    const users = ids.map(id => {
       const s = studentsVal[id] || {};
-      const dynamic = createDynamicQrToken(id);
-      const qrDataUrl = await genDynamicQrDataUrl(dynamic.token);
-      return {
-        id,
-        name: s.name || null,
-        role: s.role || null,
-        token: dynamic.token,
-        qrDataUrl,
-        qrVersion: dynamic.payload.v,
-        expiresAt: dynamic.payload.exp
-      };
-    }));
+      return { id, name: s.name || null, role: s.role || null, active: s.active !== false };
+    });
 
     const filtered = qRole ? users.filter(u => (u.role || "").toLowerCase() === qRole) : users;
     return res.json({ ok:true, count: filtered.length, data: filtered });
@@ -1175,142 +1104,13 @@ app.get("/users", requireFirebaseAdmin, async (req, res) => {
   }
 });
 
-// POST /users
-app.post("/users",requireFirebaseAdmin, async (req, res) => {
-  try {
-    let { id, name, role, token, regenerate } = req.body || {};
-
-    name = typeof name === "string" ? name.trim() : "";
-    role = typeof role === "string" ? role.trim().toLowerCase() : "";
-    const allowedRoles = ["estudiante", "docente", "admin"];
-    if (!role || !allowedRoles.includes(role)) role = "estudiante";
-    if (!name) return res.status(400).json({ ok: false, error: "name required" });
-
-    if (!id || String(id).trim() === "") {
-      const now = new Date();
-      const y = now.getFullYear();
-      const m = String(now.getMonth()+1).padStart(2,'0');
-      const d = String(now.getDate()).padStart(2,'0');
-      const rand = crypto.randomBytes(4).toString('hex').slice(0,6);
-      id = `est-${y}${m}${d}-${rand}`;
-    }
-    id = String(id);
-
-    await db.ref(`students/${id}`).update({ name, role });
-
-    const tokenSnap = await db.ref(`accessTokens/${id}`).get();
-    if (regenerate === true || !tokenSnap.exists()) {
-      token = crypto.randomBytes(12).toString("hex");
-      await db.ref(`accessTokens/${id}`).set({ token, createdAt: Date.now() });
-    } else {
-      token = String(tokenSnap.val().token || "");
-    }
-
-    const dynamic = createDynamicQrToken(id);
-    const qrDataUrl = await genDynamicQrDataUrl(dynamic.token);
-
-    await logAdminAction(req, {
-      action: tokenSnap.exists() ? "user.upsert" : "user.create",
-      entityType: "user",
-      entityId: id,
-      metadata: { role, regeneratedToken: regenerate === true || !tokenSnap.exists() }
-    });
-
-    return res.json({
-      ok: true,
-      id,
-      name,
-      role,
-      token: dynamic.token,
-      qrDataUrl,
-      qrVersion: dynamic.payload.v,
-      expiresAt: dynamic.payload.exp
-    });
-  } catch (err) {
-    console.error("POST /users error:", err);
-    return res.status(500).json({ ok:false, error:"server error" });
-  }
-});
-
-// PUT /users/:id
-app.put("/users/:id",requireFirebaseAdmin, async (req, res) => {
-  try {
-    const id = String(req.params.id || "").trim();
-    if (!id) return res.status(400).json({ ok:false, error:"missing id" });
-
-    const { name, role, regenerate } = req.body || {};
-    const allowedRoles = ["estudiante", "docente", "admin"];
-    const updates: any = {};
-    if (typeof name === "string" && name.trim() !== "") updates.name = name.trim();
-    if (typeof role === "string" && allowedRoles.includes(role.trim().toLowerCase())) updates.role = role.trim().toLowerCase();
-
-    if (Object.keys(updates).length === 0 && !regenerate) {
-      return res.status(400).json({ ok:false, error:"nothing to update" });
-    }
-
-    if (Object.keys(updates).length) {
-      await db.ref(`students/${id}`).update(updates);
-    }
-
-    let token = null;
-    if (regenerate === true) {
-      token = crypto.randomBytes(12).toString("hex");
-      await db.ref(`accessTokens/${id}`).set({ token, createdAt: Date.now() });
-    } else {
-      const tSnap = await db.ref(`accessTokens/${id}`).get();
-      if (tSnap.exists()) token = String(tSnap.val().token || null);
-    }
-
-    const sSnap = await db.ref(`students/${id}`).get();
-    const student = sSnap.exists() ? sSnap.val() : {};
-
-    const dynamic = createDynamicQrToken(id);
-    const qrDataUrl = await genDynamicQrDataUrl(dynamic.token);
-
-    await logAdminAction(req, {
-      action: regenerate === true ? "user.regenerate_token" : "user.update",
-      entityType: "user",
-      entityId: id,
-      metadata: { fields: Object.keys(updates) }
-    });
-
-    return res.json({
-      ok: true,
-      id,
-      name: student.name || null,
-      role: student.role || null,
-      token: dynamic.token,
-      qrDataUrl,
-      qrVersion: dynamic.payload.v,
-      expiresAt: dynamic.payload.exp
-    });
-  } catch (err) {
-    console.error("PUT /users/:id error:", err);
-    return res.status(500).json({ ok:false, error:"server error" });
-  }
-});
-
-// DELETE /users/:id
-app.delete("/users/:id",requireFirebaseAdmin, async (req, res) => {
-  try {
-    const id = String(req.params.id || "").trim();
-    if (!id) return res.status(400).json({ ok:false, error:"missing id" });
-
-    await db.ref(`students/${id}`).remove();
-    await db.ref(`accessTokens/${id}`).remove();
-
-    await logAdminAction(req, {
-      action: "user.delete",
-      entityType: "user",
-      entityId: id
-    });
-
-    return res.json({ ok: true, id, message: "deleted" });
-  } catch (err) {
-    console.error("DELETE /users/:id error:", err);
-    return res.status(500).json({ ok:false, error:"server error" });
-  }
-});
+// The old writes created records without an Auth account or a verified RUT.
+function retiredDirectoryWrite(_req: Request, res: Response) {
+  return res.status(410).json({ ok: false, error: 'Utiliza la sección Usuarios del portal para gestionar el padrón.' });
+}
+app.post(['/users', '/teachers', '/admins', '/guards/create'], requireFirebaseAdmin, retiredDirectoryWrite);
+app.put(['/users/:id', '/teachers/:id', '/admins/:id'], requireFirebaseAdmin, retiredDirectoryWrite);
+app.delete(['/users/:id', '/teachers/:id', '/admins/:id'], requireFirebaseAdmin, retiredDirectoryWrite);
 
 /* --------------------
    Guardias / Shifts / Authorizations
@@ -1318,9 +1118,7 @@ app.delete("/users/:id",requireFirebaseAdmin, async (req, res) => {
    - guard/shift/start, guard/shift/end, guard/authorize
    -------------------- */
 
-// guard/login
-// --- GUARD AUTH / LOGIN ---
-// --- GUARD AUTH / LOGIN (mejorado, reemplaza tu versión actual) ---
+// JWT fixtures are restricted to the isolated test server.
 app.post('/guard/login', async (req, res) => {
   if (NODE_ENV !== 'test') return res.status(410).json({ ok: false, error: 'Use /portal/login.' });
   try {
@@ -1497,16 +1295,8 @@ app.post("/guard/shift/end", requireGuard, async (req, res) => {
     }
 
     // buscar shift activo más reciente para este guard
-    const snap = await db.ref("guardShifts").orderByChild("guardId").equalTo(guardId).get();
-    const val = snap.val() || {};
-    const openShifts = Object.keys(val)
-      .map(k => ({ id: k, ...(val[k] || {}) }))
-      .filter(s => !s.endTimestamp && s.active !== false)
-      .sort((a:any,b:any)=> (b.startTimestamp||0) - (a.startTimestamp||0));
-
-    if (!openShifts.length) return res.status(404).json({ ok:false, error:"no active shift found for guard" });
-
-    const target = openShifts[0];
+    const target = await activeShiftForGuard(db, guardId);
+    if (!target) return res.status(404).json({ ok: false, error: 'No hay un turno activo.' });
     const closed = await endShift(db, guardId, target.id, (req as any).portal?.uid || guardId, notes === undefined ? undefined : String(notes));
     if (!closed) return res.status(409).json({ ok: false, error: 'shift already ended or changed' });
     return res.json({ ok:true, shiftId: target.id, endTimestamp: closed.endTimestamp, message:"closed latest active shift" });
@@ -1527,7 +1317,8 @@ app.get("/guardShifts", requireAdminOrGuard, async (req, res) => {
     const isAdmin = !!(req as any).admin;
     const guardIdQ = requesterGuardId || String(req.query.guardId || "").trim();
     const activeQ = String(req.query.active || "").toLowerCase(); // "true"|"false"|""
-    const snap = await db.ref("guardShifts").get();
+    const shiftsRef = db.ref('guardShifts');
+    const snap = await (guardIdQ ? shiftsRef.orderByChild('guardId').equalTo(guardIdQ) : shiftsRef).get();
     const val = snap.val() || {};
     let arr = Object.keys(val).map(k => ({ id: k, ...(val[k] || {}) }));
     if (guardIdQ) arr = arr.filter(s => String(s.guardId) === guardIdQ);
@@ -1548,7 +1339,8 @@ app.get("/guardAuthorizations", requireAdminOrGuard, async (req, res) => {
   try {
     const requesterGuardId = (req as any).guard?.id ? String((req as any).guard.id) : "";
     const guardId = requesterGuardId || String(req.query.guardId || "").trim();
-    const snap = await db.ref("guardAuthorizations").get();
+    const authorizations = db.ref('guardAuthorizations');
+    const snap = await (guardId ? authorizations.orderByChild('guardId').equalTo(guardId) : authorizations).get();
     const val = snap.val() || {};
     const arr = Object.keys(val).map(k => ({ id: k, ...val[k] }));
     const filtered = guardId ? arr.filter(a => a.guardId === guardId) : arr;
@@ -1559,28 +1351,25 @@ app.get("/guardAuthorizations", requireAdminOrGuard, async (req, res) => {
   }
 });
 
-// GET /guards  (requireAdmin)
-app.get('/guards',requireFirebaseAdmin, async (req, res) => {
+app.get(['/guards', '/admin/guards'], requireFirebaseAdmin, async (req, res) => {
   try {
     const snap = await db.ref('guards').get();
-    const val = snap.val() || {};
-    const out = Object.keys(val).map(k => ({ id: k, name: val[k].name || null }));
-    return res.json({ ok:true, count: out.length, data: out });
-  } catch (err) {
-    console.error('/guards error:', err);
-    return res.status(500).json({ ok:false, error: 'server error' });
+    const extended = req.path.startsWith('/admin/');
+    const data = Object.entries(snap.val() || {}).map(([id, guard]: [string, any]) => ({
+      id, name: guard?.name || null,
+      ...(extended ? { lastLogin: guard?.lastLogin || null, createdAt: guard?.createdAt || null } : {})
+    }));
+    return res.json({ ok: true, count: data.length, data });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'No se pudo consultar el listado de guardias.' });
   }
 });
 
-const GUARDS_PATH = 'guards'; 
-
-app.get('/api/guards/:id/pin', requireFirebaseAdmin, async (_req, res) => {
-    return res.status(410).json({
-      ok: false,
-      error: "plain pin retrieval disabled",
-      message: "Por seguridad, los PIN no se leen en texto plano. Use el flujo de reseteo para generar un PIN de un solo uso."
-    });
-});
+function retiredGuardPin(_req: Request, res: Response) {
+  return res.status(410).json({ ok: false, error: 'Usa Recuperar contraseña en el portal de acceso.' });
+}
+app.get('/api/guards/:id/pin', requireFirebaseAdmin, retiredGuardPin);
+app.post('/admin/guards/:id/reset-pin', requireFirebaseAdmin, retiredGuardPin);
 
 /* --------------------
    Teachers endpoints
@@ -1592,85 +1381,10 @@ app.get("/teachers",requireFirebaseAdmin, async (req, res) => {
     const snap = await db.ref("teachers").get();
     const val = snap.val() || {};
     const ids = Object.keys(val);
-    const out = await Promise.all(ids.map(async id => {
-      const dynamic = createDynamicQrToken(id);
-      const qrDataUrl = await genDynamicQrDataUrl(dynamic.token);
-      return { id, name: val[id].name || null, createdAt: val[id].createdAt || null, token: dynamic.token, qrDataUrl, qrVersion: dynamic.payload.v, expiresAt: dynamic.payload.exp };
-    }));
+    const out = ids.map(id => ({ id, name: val[id].name || null, createdAt: val[id].createdAt || null }));
     return res.json({ ok:true, count: out.length, data: out });
   } catch (err) {
     console.error("GET /teachers", err);
-    return res.status(500).json({ ok:false, error:"server error" });
-  }
-});
-
-// POST /teachers
-app.post("/teachers",requireFirebaseAdmin, async (req, res) => {
-  try {
-    let { id, name } = req.body || {};
-    if (!name || String(name).trim()==="") return res.status(400).json({ ok:false, error:"name required" });
-    name = String(name).trim();
-
-    if (!id || String(id).trim()==="") {
-      const now = Date.now();
-      const rand = crypto.randomBytes(3).toString('hex');
-      id = `teacher-${now.toString().slice(-6)}-${rand}`;
-    }
-    id = String(id);
-
-    await db.ref(`teachers/${id}`).update({ name, role:"docente", createdAt: Date.now() });
-    const dynamic = createDynamicQrToken(id);
-    const qrDataUrl = await genDynamicQrDataUrl(dynamic.token);
-    await logAdminAction(req, {
-      action: "teacher.create",
-      entityType: "teacher",
-      entityId: id
-    });
-    return res.json({ ok:true, id, name, token: dynamic.token, qrDataUrl, qrVersion: dynamic.payload.v, expiresAt: dynamic.payload.exp });
-  } catch (err) {
-    console.error("POST /teachers", err);
-    return res.status(500).json({ ok:false, error:"server error" });
-  }
-});
-
-// PUT /teachers/:id
-app.put("/teachers/:id",requireFirebaseAdmin, async (req, res) => {
-  try {
-    const id = String(req.params.id || "");
-    const { name } = req.body || {};
-    if (!id) return res.status(400).json({ ok:false, error:"missing id" });
-    if (!name) return res.status(400).json({ ok:false, error:"name required" });
-    await db.ref(`teachers/${id}`).update({ name });
-    const dynamic = createDynamicQrToken(id);
-    const qrDataUrl = await genDynamicQrDataUrl(dynamic.token);
-    await logAdminAction(req, {
-      action: "teacher.update",
-      entityType: "teacher",
-      entityId: id,
-      metadata: { fields: ["name"] }
-    });
-    return res.json({ ok:true, id, name, token: dynamic.token, qrDataUrl, qrVersion: dynamic.payload.v, expiresAt: dynamic.payload.exp });
-  } catch (err) {
-    console.error("PUT /teachers/:id", err);
-    return res.status(500).json({ ok:false, error:"server error" });
-  }
-});
-
-// DELETE /teachers/:id
-app.delete("/teachers/:id",requireFirebaseAdmin , async (req, res) => {
-  try {
-    const id = String(req.params.id || "");
-    if (!id) return res.status(400).json({ ok:false, error:"missing id" });
-    await db.ref(`teachers/${id}`).remove();
-    await db.ref(`accessTokens/${id}`).remove();
-    await logAdminAction(req, {
-      action: "teacher.delete",
-      entityType: "teacher",
-      entityId: id
-    });
-    return res.json({ ok:true, id, message:"deleted" });
-  } catch (err) {
-    console.error("DELETE /teachers/:id", err);
     return res.status(500).json({ ok:false, error:"server error" });
   }
 });
@@ -1680,17 +1394,12 @@ app.delete("/teachers/:id",requireFirebaseAdmin , async (req, res) => {
    -------------------- */
 
 // GET /admins
-// GET /admins  (requireAdmin)  — reemplaza tu handler actual por este
 app.get('/admins',requireFirebaseAdmin, async (req, res) => {
   try {
-    // DEBUG: mostrar el header que vino en la petición
-
     const snap = await db.ref('admins').get();
     const val = snap.val() || {};
 
-    // DEBUG: keys encontradas en la DB
     const keys = Object.keys(val || {});
-    console.log('DEBUG /admins -> firebase keys count:', keys.length, 'keys:', keys.slice(0,20));
 
     // convertir a array uniforme [{ id, name, ... }]
     const out = keys.map(k => {
@@ -1716,58 +1425,12 @@ app.get('/admins',requireFirebaseAdmin, async (req, res) => {
 
 
 
-// DEBUG endpoint protegido y disponible solo en desarrollo.
-app.get('/debug/admins', requireFirebaseAdmin, async (req, res) => {
-  if (IS_PRODUCTION) return res.status(404).json({ ok: false, error: "not found" });
-  try {
-    const snap = await db.ref('admins').get();
-    const val = snap.val() || {};
-    const sanitized = Object.keys(val || {}).map(k => ({
-      id: String(val[k]?.id || k),
-      name: val[k]?.name || val[k]?.fullName || val[k]?.nombre || null,
-      email: val[k]?.email || null,
-      role: val[k]?.role || null,
-      createdAt: val[k]?.createdAt || null
-    }));
-    return res.json({ ok: true, data: sanitized, keys: Object.keys(val || {}) });
-  } catch (e) {
-    console.error('debug/admins error', e);
-    return res.status(500).json({ ok: false, error: 'server error' });
-  }
-});
-
-
-// POST /admins
-app.post("/admins",requireFirebaseAdmin, async (req, res) => {
-  try {
-    let { id, name } = req.body || {};
-    if (!name || String(name).trim()==="") return res.status(400).json({ ok:false, error:"name required" });
-    name = String(name).trim();
-    if (!id || String(id).trim()==="") {
-      const now = Date.now();
-      const rand = crypto.randomBytes(3).toString('hex');
-      id = `admin-${now.toString().slice(-6)}-${rand}`;
-    }
-    id = String(id);
-    await db.ref(`admins/${id}`).update({ name, role:"admin", createdAt: Date.now() });
-    const dynamic = createDynamicQrToken(id);
-    const qrDataUrl = await genDynamicQrDataUrl(dynamic.token);
-    await logAdminAction(req, {
-      action: "admin_profile.create",
-      entityType: "admin",
-      entityId: id
-    });
-    return res.json({ ok:true, id, name, token: dynamic.token, qrDataUrl, qrVersion: dynamic.payload.v, expiresAt: dynamic.payload.exp });
-  } catch (err) {
-    console.error("POST /admins", err);
-    return res.status(500).json({ ok:false, error:"server error" });
-  }
-});
-
-
 app.post('/admin/guard/shift/end',requireFirebaseAdmin, async (req, res) => {
   try {
     const { guardId, shiftId, notes } = req.body || {};
+    if ((shiftId !== undefined && !validDatabaseKey(shiftId)) || (guardId !== undefined && !validDatabaseKey(guardId))) {
+      return res.status(400).json({ ok: false, error: 'Identificador de guardia o turno inválido.' });
+    }
 
     if (shiftId) {
       const sSnap = await db.ref(`guardShifts/${shiftId}`).get();
@@ -1788,16 +1451,8 @@ app.post('/admin/guard/shift/end',requireFirebaseAdmin, async (req, res) => {
 
     if (!guardId) return res.status(400).json({ ok:false, error: 'guardId or shiftId required' });
 
-    const snap = await db.ref("guardShifts").orderByChild("guardId").equalTo(guardId).get();
-    const val = snap.val() || {};
-    const openShifts = Object.keys(val)
-      .map(k => ({ id: k, ...(val[k] || {}) }))
-      .filter(s => !s.endTimestamp && s.active !== false)
-      .sort((a:any,b:any)=> (b.startTimestamp||0) - (a.startTimestamp||0));
-
-    if (!openShifts.length) return res.status(404).json({ ok:false, error: 'no active shift found for guard' });
-
-    const target = openShifts[0];
+    const target = await activeShiftForGuard(db, guardId);
+    if (!target) return res.status(404).json({ ok: false, error: 'No hay un turno activo.' });
     const closed = await endShift(db, guardId, target.id, (req as any).portal?.uid || (req as any).admin.uid, notes === undefined ? undefined : String(notes));
     if (!closed) return res.status(409).json({ ok: false, error: 'shift already ended' });
     const endTs = closed.endTimestamp;
@@ -1816,149 +1471,27 @@ app.post('/admin/guard/shift/end',requireFirebaseAdmin, async (req, res) => {
   }
 });
 
-app.post("/admin/guards/:id/reset-pin", requireFirebaseAdmin, async (req, res) => {
-  try {
-    const id = String(req.params.id || "").trim();
-    if (!id) return res.status(400).json({ ok:false, error:"missing id" });
-
-    // Verificar que el guard exista
-    const gSnap = await db.ref(`guards/${id}`).get();
-    if (!gSnap.exists()) return res.status(404).json({ ok:false, error:"guard not found" });
-
-    // Generar PIN temporal: 6 dígitos
-    const tempPin = crypto.randomInt(100000, 1000000).toString();
-    const saltRounds = 10;
-    const hash = await bcrypt.hash(tempPin, saltRounds);
-
-    // Fechas
-    const now = Date.now();
-    const expiresMs = 10 * 60 * 1000; // 10 minutos
-    const expiresAt = now + expiresMs;
-
-    // Guardar el hash temporal. Se promoverá a permanente solo si se usa antes de expirar.
-    await db.ref(`guards/${id}`).update({
-      tempPinHash: hash,
-      tempPinCreatedAt: now,
-      tempPinExpiresAt: expiresAt,
-      tempPinInvalidatedAt: null
-    });
-
-    await logAdminAction(req, {
-      action: "guard.reset_pin",
-      entityType: "guard",
-      entityId: id,
-      metadata: { expiresAt, note: req.body?.note || null }
-    });
-
-    // Devolver el PIN temporal SOLO en la respuesta (mostrar una vez en UI)
-    return res.json({
-      ok: true,
-      message: "PIN temporal generado (mostrar sólo una vez).",
-      tempPin,
-      expiresAt
-    });
-  } catch (err) {
-    console.error("POST /admin/guards/:id/reset-pin error:", err);
-    return res.status(500).json({ ok:false, error:"server error" });
-  }
-});
-
-// GET /admin/guards  (mejorado) - requiere requireAdmin
-app.get("/admin/guards",requireFirebaseAdmin, async (req, res) => {
-  try {
-    const snap = await db.ref('guards').get();
-    const val = snap.val() || {};
-    const ids = Object.keys(val);
-    const out = await Promise.all(ids.map(async id => {
-      const g = val[id] || {};
-      // opcional: leer últimos datos relevantes
-      const lastLogin = g.lastLogin || null;
-      const createdAt = g.createdAt || null;
-      // no entregar pinHash
-      return { id, name: g.name || null, lastLogin, createdAt };
-    }));
-    return res.json({ ok: true, count: out.length, data: out });
-  } catch (err) {
-    console.error("/admin/guards error:", err);
-    return res.status(500).json({ ok:false, error:"server error" });
-  }
-});
-
-
-// PUT /admins/:id
-app.put("/admins/:id",requireFirebaseAdmin, async (req, res) => {
-  try {
-    const id = String(req.params.id || "");
-    const { name } = req.body || {};
-    if (!id) return res.status(400).json({ ok:false, error:"missing id" });
-    if (!name) return res.status(400).json({ ok:false, error:"name required" });
-    await db.ref(`admins/${id}`).update({ name });
-    const dynamic = createDynamicQrToken(id);
-    const qrDataUrl = await genDynamicQrDataUrl(dynamic.token);
-    await logAdminAction(req, {
-      action: "admin_profile.update",
-      entityType: "admin",
-      entityId: id,
-      metadata: { fields: ["name"] }
-    });
-    return res.json({ ok:true, id, name, token: dynamic.token, qrDataUrl, qrVersion: dynamic.payload.v, expiresAt: dynamic.payload.exp });
-  } catch (err) {
-    console.error("PUT /admins/:id", err);
-    return res.status(500).json({ ok:false, error:"server error" });
-  }
-});
-
-const rtdb = getDatabase();
-
+// The legacy client is limited to the same display-name edit as the portal.
 app.put('/api/admins/:id', requireFirebaseAdmin, async (req, res) => {
-    // 1. Obtener el ID del administrador de la URL (ruta param)
-    const adminId = req.params.id; 
-    
-    // 2. Obtener los datos a actualizar del cuerpo de la solicitud
-    const newData = req.body; // Contiene username, rol, etc.
-
-    // Opcional: Quitar campos de control si existen (como el ID si se envió doblemente)
-    delete newData.id; 
-
-    try {
-        // 3. Crear la referencia al nodo específico del administrador
-        // Asumiendo que tus admins se guardan en el path "admins/[adminId]"
-        const adminRef = rtdb.ref(`admins/${adminId}`); 
-        
-        // 4. Usar el método .update() de Firebase para actualizar (mergear) los campos
-        await adminRef.update(newData); 
-
-        await logAdminAction(req, {
-          action: "admin_profile.update",
-          entityType: "admin",
-          entityId: adminId,
-          metadata: { fields: Object.keys(newData) }
-        });
-
-        return res.status(200).json({ message: 'Administrador actualizado con éxito.' });
-    } catch (error) {
-        console.error("Error al actualizar admin en Firebase:", error);
-        return res.status(500).json({ error: 'Error interno al actualizar el administrador.' });
-    }
-});
-
-
-// DELETE /admins/:id
-app.delete("/admins/:id",requireFirebaseAdmin, async (req, res) => {
+  const adminId = req.params.id;
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  if (!validDatabaseKey(adminId) || !name || name.length > 120 || Object.keys(req.body).some(k => k !== 'name')) {
+    return res.status(400).json({ ok: false, error: 'Solo se admite editar el nombre.' });
+  }
   try {
-    const id = String(req.params.id || "");
-    if (!id) return res.status(400).json({ ok:false, error:"missing id" });
-    await db.ref(`admins/${id}`).remove();
-    await db.ref(`accessTokens/${id}`).remove();
-    await logAdminAction(req, {
-      action: "admin_profile.delete",
-      entityType: "admin",
-      entityId: id
-    });
-    return res.json({ ok:true, id, message:"deleted" });
-  } catch (err) {
-    console.error("DELETE /admins/:id", err);
-    return res.status(500).json({ ok:false, error:"server error" });
+    const ref = db.ref(`admins/${adminId}`);
+    const watcher = () => {};
+    ref.on('value', watcher, () => {});
+    try {
+      await ref.get();
+      const result = await ref.transaction(value => value ? { ...value, name } : undefined, undefined, false);
+      if (!result.committed) return res.status(404).json({ ok: false, error: 'Administrador no encontrado.' });
+    } finally { ref.off('value', watcher); }
+    await logAdminAction(req, { action: 'admin_profile.update', entityType: 'admin',
+      entityId: adminId, metadata: { fields: ['name'] } });
+    return res.json({ ok: true, message: 'Administrador actualizado.' });
+  } catch {
+    return res.status(503).json({ ok: false, error: 'No se pudo actualizar el administrador.' });
   }
 });
 
@@ -1968,57 +1501,24 @@ app.delete("/admins/:id",requireFirebaseAdmin, async (req, res) => {
 app.get("/shift/:shiftId/history",requireFirebaseAdmin, async (req, res) => {
   try {
     const shiftId = String(req.params.shiftId || "");
-    if (!shiftId) return res.status(400).json({ ok: false, error: "missing shiftId" });
-    const sSnap = await db.ref(`guardShifts/${shiftId}`).get();
-    if (!sSnap.exists()) return res.status(404).json({ ok: false, error: "shift not found" });
-    const shift = sSnap.val();
-    const start = Number(shift.startTimestamp || 0);
-    const end = Number(shift.endTimestamp || (Date.now() + 1000*60*60*24));
-    const ahSnap = await db.ref("accessHistory").get();
-    const ah = ahSnap.val() || {};
-    const rows = Object.keys(ah)
-      .map(k => ({ id: k, ...ah[k] }))
-      .filter((r: any) => {
-        if (r.shiftId) return r.shiftId === shiftId;
-        return Number(r.timestamp || 0) >= start && Number(r.timestamp || 0) <= end;
-      })
-      .sort((a:any,b:any)=> (a.timestamp||0) - (b.timestamp||0));
-    const enriched = await Promise.all(rows.map(async (r: any) => {
-      if (r.id) {
-        const s = await db.ref(`students/${r.id}`).get();
-        r.studentName = s.exists() ? s.val().name : null;
-      }
-      return r;
-    }));
-    return res.json({ ok: true, count: enriched.length, data: enriched, shift });
+    if (!validDatabaseKey(shiftId)) return res.status(400).json({ ok: false, error: 'Turno inválido.' });
+    const shift = (await db.ref(`guardShifts/${shiftId}`).get()).val();
+    if (!shift) return res.status(404).json({ ok: false, error: 'Turno no encontrado.' });
+    if (!validDatabaseKey(shift.guardId) || !Number.isSafeInteger(shift.startTimestamp)) {
+      return res.status(409).json({ ok: false, error: 'El turno carece de fecha o guardia válido.' });
+    }
+    const guardUid = (await db.ref(`guards/${shift.guardId}/authUid`).get()).val();
+    const now = Date.now(), end = Number(shift.endTimestamp || now);
+    const viewer = { uid: adminActor(req), id: adminActor(req), role: 'admin' as const };
+    const page = await readHistoryPage(db, viewer, { ...req.query, from: String(shift.startTimestamp),
+      to: req.query.to ?? String(end) }, row => Number(row.timestamp) <= end &&
+        eventsForShift([row], shift.guardId, guardUid, { ...shift, id: shiftId }, now).length === 1);
+    const data = page.data.map(row => ({ ...row, studentName: row.name }));
+    return res.json({ ok: true, ...page, count: data.length, data, shift });
   } catch (err) {
+    if (err instanceof HistoryInputError) return res.status(400).json({ ok: false, error: err.message });
     console.error("GET shift history", err);
     return res.status(500).json({ ok: false, error: "server error" });
-  }
-});
-
-app.post('/guards/create', requireFirebaseAdmin, async (req, res) => {
-  try {
-    const { id, name, pin } = req.body;
-    if (!id || !name || !pin) return res.status(400).json({ ok: false, error: 'missing fields' });
-
-    const hash = await bcrypt.hash(pin, 10);
-    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return res.status(400).json({ ok: false, error: 'invalid id' });
-    const created = await db.ref(`guards/${id}`).transaction(current => current ? undefined : {
-      name, pinHash: hash, active: true, createdAt: Date.now()
-    }, undefined, false);
-    if (!created.committed) return res.status(409).json({ ok: false, error: 'guard already exists' });
-
-    await logAdminAction(req, {
-      action: "guard.create",
-      entityType: "guard",
-      entityId: id
-    });
-
-    res.json({ ok: true, id, name });
-  } catch (err) {
-    console.error('Error creando guard:', err);
-    res.status(500).json({ ok: false, error: 'server' });
   }
 });
 
@@ -2041,7 +1541,8 @@ app.get('/', (req, res) => {
   res.sendFile(path.join(frontendPath, "portal.html"));
 });
 
-// Optional: fallback for other non-API routes (helps SPA links) — only if you want it
+// A missing API path must never produce the login page with HTTP 200.
+app.use(['/portal', '/api', '/admin', '/guard'], (_req, res) => res.status(404).json({ ok: false, error: 'Ruta no encontrada.' }));
 app.get(/^\/(?!guard|admin|history|verify|validate|users|api).*/, (req, res) => {
   res.sendFile(path.join(frontendPath, "portal.html"));
 });
@@ -2051,7 +1552,9 @@ app.get(/^\/(?!guard|admin|history|verify|validate|users|api).*/, (req, res) => 
    Inicio servidor
    -------------------- */
 const PORT = Number(process.env.PORT || 3000);
-const httpServer = app.listen(PORT, () => {
+const host = usingFirebaseEmulators || process.env.BIND_HOST === '127.0.0.1'
+  ? '127.0.0.1' : process.env.RENDER === 'true' ? '0.0.0.0' : undefined;
+const httpServer = app.listen({ port: PORT, host }, () => {
   console.log(`Servidor corriendo en puerto ${PORT}`);
 });
 httpServer.requestTimeout = 15_000;

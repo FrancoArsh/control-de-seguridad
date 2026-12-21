@@ -8,10 +8,11 @@ import { initializeApp, deleteApp } from "firebase-admin/app";
 import { getDatabase } from "firebase-admin/database";
 
 const root = path.resolve(import.meta.dirname, "..");
-const projectId = process.env.GCLOUD_PROJECT || "control-de-seguridad-test";
-const emulatorHost = process.env.FIREBASE_DATABASE_EMULATOR_HOST || "127.0.0.1:9000";
+const projectId = 'demo-operations-' + process.pid + '-' + Date.now().toString(36);
+const emulatorHost = process.env.FIREBASE_DATABASE_EMULATOR_HOST;
+assert.match(emulatorHost || '', /^(127\.0\.0\.1|localhost):\d+$/, 'Se requiere Firebase Emulator local.');
 const databaseUrl = `http://${emulatorHost}?ns=${projectId}`;
-const outputDir = path.join(root, ".tmp", "backup-test");
+const outputDir = path.join(root, ".tmp", projectId);
 let seedApp;
 
 function runScript(script, args, extraEnv = {}) {
@@ -21,6 +22,7 @@ function runScript(script, args, extraEnv = {}) {
       cwd: root,
       env: {
         ...process.env,
+        FIREBASE_SERVICE_ACCOUNT: '', GOOGLE_APPLICATION_CREDENTIALS: '',
         FIREBASE_DATABASE_EMULATOR_HOST: emulatorHost,
         FIREBASE_DATABASE_URL: databaseUrl,
         GCLOUD_PROJECT: projectId,
@@ -61,8 +63,11 @@ before(async () => {
 });
 
 after(async () => {
-  await fs.rm(path.join(root, ".tmp"), { recursive: true, force: true });
-  if (seedApp) await deleteApp(seedApp);
+  await fs.rm(outputDir, { recursive: true, force: true });
+  if (seedApp) {
+    try { await getDatabase(seedApp).ref().remove(); }
+    finally { await deleteApp(seedApp); }
+  }
 });
 
 test("genera respaldo con secretos redactados", async () => {
@@ -192,19 +197,24 @@ test("eliminación individual de visita conserva a terceros y es repetible", asy
     fixture["attendance/sesion-antigua/" + id + "/evt-retirado-del-historial"] = { type: "entry" };
     fixture["accessState/" + id] = { _pendingAccess: { event: description, status: "pending" } };
   }
+  const memberState = { accessDisabled: true, lastTimestamp: 123, _usedQrNonces: { used: { expiresAt: 3000 } } };
+  fixture["accessState/member"] = { ...memberState, _pendingAccess: { kind: "manual", status: "pending",
+    event: { id: visitor, name: "Persona sintética", rut: "RUT de prueba" } } };
+  fixture["accessState/other-member"] = { ...memberState, _pendingAccess: { kind: "manual", status: "pending",
+    event: { id: other, name: "Otra persona" } } };
   await db.ref().update(fixture);
   const previousBackup = await runScript("backup-rtdb.mjs", [
     "--output=" + outputDir, "--file=before-erasure.json", "--encrypt=true"
   ]);
   assert.equal(previousBackup.encrypted, true);
   const call = (...flags) => runScript("delete-personal-data.mjs", ["--id=" + visitor, ...flags]);
-  const expected = { accessHistory: 1, adminAuditLog: 1, attendanceSessions: 2, accessState: 1 };
+  const expected = { accessHistory: 1, adminAuditLog: 1, attendanceSessions: 2, accessState: 2 };
   assert.deepEqual((await call()).counts, expected);
   await assert.rejects(call("--confirm=true"), /writers-stopped/);
   assert.deepEqual((await call("--writers-stopped=true", "--confirm=true")).counts, expected);
   for (const [key, original] of Object.entries(fixture)) {
     const current = (await db.ref(key).get()).val();
-    assert.deepEqual(current, key.includes(visitor) ? null : original);
+    assert.deepEqual(current, key.includes(visitor) ? null : key === "accessState/member" ? memberState : original);
   }
   assert.deepEqual((await call("--confirm=true", "--writers-stopped=true")).counts,
     { accessHistory: 0, adminAuditLog: 0, attendanceSessions: 0, accessState: 0 });
@@ -219,7 +229,7 @@ test("eliminación individual de visita conserva a terceros y es repetible", asy
   await call("--confirm=true", "--writers-stopped=true");
   assert.deepEqual((await call()).counts, { accessHistory: 0, adminAuditLog: 0, attendanceSessions: 0, accessState: 0 });
   for (const [key, original] of Object.entries(fixture)) {
-    assert.deepEqual((await db.ref(key).get()).val(), key.includes(visitor) ? null : original);
+    assert.deepEqual((await db.ref(key).get()).val(), key.includes(visitor) ? null : key === "accessState/member" ? memberState : original);
   }
   console.log("Recuperación previa al borrado: solicitud reaplicada, visita eliminada, tercera persona intacta.");
 });

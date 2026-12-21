@@ -8,10 +8,11 @@ import { initializeApp, deleteApp } from "firebase-admin/app";
 import { getDatabase } from "firebase-admin/database";
 
 const root = path.resolve(import.meta.dirname, "..");
-const projectId = process.env.GCLOUD_PROJECT || "control-de-seguridad-test";
-const emulatorHost = process.env.FIREBASE_DATABASE_EMULATOR_HOST || "127.0.0.1:9000";
+const projectId = 'demo-recovery-' + process.pid + '-' + Date.now().toString(36);
+const emulatorHost = process.env.FIREBASE_DATABASE_EMULATOR_HOST;
+assert.match(emulatorHost || '', /^(127\.0\.0\.1|localhost):\d+$/, 'Se requiere Firebase Emulator local.');
 const databaseUrl = `http://${emulatorHost}?ns=${projectId}`;
-const outputDir = path.join(root, ".tmp", "recovery-test");
+const outputDir = path.join(root, ".tmp", projectId);
 let seedApp;
 
 function runScript(args) {
@@ -20,6 +21,7 @@ function runScript(args) {
       cwd: root,
       env: {
         ...process.env,
+        FIREBASE_SERVICE_ACCOUNT: '', GOOGLE_APPLICATION_CREDENTIALS: '',
         FIREBASE_DATABASE_EMULATOR_HOST: emulatorHost,
         FIREBASE_DATABASE_URL: databaseUrl,
         GCLOUD_PROJECT: projectId
@@ -50,8 +52,11 @@ before(async () => {
 });
 
 after(async () => {
-  await fs.rm(path.join(root, ".tmp"), { recursive: true, force: true });
-  if (seedApp) await deleteApp(seedApp);
+  await fs.rm(outputDir, { recursive: true, force: true });
+  if (seedApp) {
+    try { await getDatabase(seedApp).ref().remove(); }
+    finally { await deleteApp(seedApp); }
+  }
 });
 
 test("preview no modifica y apply rota token y PIN", async () => {
