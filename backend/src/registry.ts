@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Database } from 'firebase-admin/database';
 import { withDirectoryOperation } from './guard-operation';
 
@@ -44,4 +45,24 @@ export async function writeProfile<T>(db: Database, rut: string, ownPath: string
     if (hits.some(Boolean)) throw new DuplicateRut();
     return work();
   });
+}
+
+
+export type PersonRole = AccountRole | 'visitor';
+export function exceptionEvidenceId(rut: string): string {
+  const value = normalizeRut(rut);
+  if (!value) throw new Error('Invalid RUT');
+  return 'manual-' + createHash('sha256').update(value).digest('hex');
+}
+
+export function accessIdentity(role: PersonRole, value: string) {
+  const id = role === 'visitor' ? exceptionEvidenceId(value) : value;
+  if (!id || Buffer.byteLength(id, 'utf8') > 768 || /[.#$\[\]/\u0000-\u001f\u007f]/.test(id) ||
+      role === 'member' && /^manual-[a-f0-9]{64}$/.test(id)) throw new Error('Invalid access identity');
+  const staffRole = role === 'admin' || role === 'guard' ? role : undefined;
+  return {
+    id, role, staffRole,
+    profilePath: role === 'visitor' ? null : collections[role] + '/' + id,
+    statePath: staffRole ? 'staffAccessState/' + staffRole + '/' + id : 'accessState/' + id
+  };
 }

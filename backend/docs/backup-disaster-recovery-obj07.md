@@ -1,0 +1,50 @@
+# OBJ-07: respaldo, restauración, retención y eliminación
+
+## Qué se guarda y qué no
+
+El alcance completo incluye estudiantes/docentes, guardias, administradores, vínculos portalProfiles, presencia y espera de acceso de miembros y personal, turnos, autorizaciones de guardia, historial, asistencia, auditoría administrativa y de seguridad, y eventos de publicación pendientes. Se guardan el UID, correo, estado, nombre y tipos de proveedor de Auth como inventario: no se guardan contraseñas, hashes, claims, factores MFA ni tokens. Firebase Auth no se restaura automáticamente en un destino operativo.
+
+No se copian sesiones actuales, punteros de sesión, credenciales estáticas, PIN, contadores de QR usados, secretos de recuperación ni bloqueos operativos. Un evento en cola mantiene su evidencia y pierde sus nonces; recuperarlo publica el evento ya autorizado, no rehabilita el QR. El identificador de sesión operacional de la asistencia no es una cookie de autenticación y sí se conserva.
+
+Cada archivo permanente usa AES-256-GCM, IV aleatorio y clave de 32 bytes. El manifiesto incluye versión 3, proyecto, intervalo de captura, fecha, alcance, conteos e integridad. Se valida después de escribir sin sobrescribir artefactos. Se leen dos veces las colecciones autorizadas: si divergen durante la captura se descarta el intento. Para una copia consistente entre RTDB y Auth, ejecutar en una ventana estable y congelar altas, cambios de roles y escritores cuando sea viable; dos lecturas iguales no constituyen una transacción entre servicios. Guardar la clave fuera del respaldo, en un gestor o en una ubicación local protegida distinta, con control por operador. Una máquina que aloja el único respaldo y la única clave no protege de pérdida de la máquina; usar segunda copia cifrada fuera del host con acceso controlado. Los respaldos anteriores a v3 no se aplican directamente con el comando nuevo.
+
+## Ejecutar y restaurar
+
+1. Configurar el proyecto, URL y credencial exactos. Los scripts no cargan un .env por defecto. Para un entorno remoto usar una configuración explícita (Node --env-file) con sus propias credenciales y clave. No guardar esos archivos en el repositorio.
+2. Para respaldar: node --env-file=RUTA_PRIVADA scripts/backup-rtdb.mjs --project=ID --output=CARPETA_PROTEGIDA. Confirmar el recibo y los conteos, conservar la clave aparte. No archivar una copia parcial como si fuera completa.
+3. La herramienta de restauración sólo acepta un emulador local con proyecto demo y namespace coincidente. Primero previsualizar: node scripts/restore-rtdb.mjs --file=RUTA --source-project=ORIGEN --project=DESTINO_DEMO. Revisar alcance, conteos, relaciones, sesiones excluidas y huella del plan.
+4. En el mismo destino, con escritores detenidos, usar --apply=true --preview=HUELLA --writers-stopped=true. Se rechazan los cambios en el archivo o destino desde la vista previa. Un destino que ya tenga datos requiere --replace=true desde la misma previsualización. La escritura en RTDB es atómica, se compara la versión restaurada y se registra un recibo de auditoría.
+5. Restaurar primero en una base aislada y comprobar UID, claves operativas, roles, vínculos, turnos, historial, auditoría y colas. Registrar discrepancias preexistentes por separado: copiar exactamente un legado incompleto no lo corrige. Antes de recuperar colas tras una restauración real, revisar y reaplicar las eliminaciones autorizadas posteriores a la copia para no reintroducir datos.
+6. Si todavía existe el Firebase Auth original, preservar sus UID y permisos y revocar sesiones. Si ya no existe, recrear las entradas con los UID inventariados, inicialmente desactivadas; verificar altas y correo con una fuente autorizada y volver a vincular explícitamente los administradores. Aprobar la reactivación individual; restablecer la contraseña a través del flujo autorizado, reconectar los proveedores y reinscribir MFA si corresponde. No se debe habilitar una cuenta sólo por coincidencia de correo. Rotar las claves de firma JWT/QR, invalidar cookies y tokens, regenerar credenciales y validar acceso de un administrador legítimo y al menos un usuario por rol antes de reabrir.
+7. Revisar manifestación de integridad, listar lo excluido y medir RTO/RPO con el simulacro. No enviar correos de recuperación a personas reales durante un ensayo. No restaurar Firebase principal con este CLI ni importar el respaldo sobre un entorno en uso. Un futuro cutover real requiere autorización, coordinación con los operadores de Firebase e infraestructura aislada validada.
+8. Reversión: mientras el destino sea temporal, desecharlo y restaurar otra copia aprobada. Antes de un futuro cutover, conservar una copia verificada del estado anterior, las reglas, configuración referenciada y recibos/solicitudes de supresión. Si falla la comprobación, no abrir tráfico, volver al entorno anterior con credenciales rotadas o recuperar en otro destino aislado. No intentar recuperar contraseñas o tokens de archivos. Si RTDB se eliminó y falla la eliminación de Auth, la cuenta queda desactivada y revocada; reconciliar sólo ese UID antes de concluir.
+
+## Retención propuesta, no activada en producción
+
+| Datos | Regla inicial |
+| --- | --- |
+| Perfiles y vínculos | Durante relación activa; revisar bajas y propósito, sin eliminación por calendario automática. |
+| Historial de ingreso y excepciones | 90 días, salvo conservación aprobada mediante marca de retención. |
+| Auditoría administrativa | 365 días; conservar recibos críticos o bajo investigación por más tiempo autorizado. |
+| Seguridad | 90 días, con las mismas excepciones de conservación. |
+| Turnos | Revisar a los 365 días; no borrar turnos abiertos o referenciados mientras la evidencia los requiera. No automatizado. |
+| Asistencia | Revisar junto con su historial asociado; no borrar una sesión completa por identificar a una persona. No automatizado. |
+| Sesiones activas y nonces | Nunca en respaldos. Eliminar expirados según hora de expiración y retirar sólo el puntero que pertenezca a la sesión eliminada. |
+| Respaldos cifrados | Una copia diaria propuesta, 30 días de retención inicial. Copias bajo conservación aparte. Purga principal no habilitada. |
+
+retention-rtdb usa los índices existentes, lotes de hasta 500 por grupo y fechas separadas. Sólo aplica con huella actual, hora de vista previa, proyecto y confirmación de escritores detenidos. Revisar la política, requisitos institucionales y retenciones extraordinarias antes de aprobar cualquier lote. Principal: vista previa permitida; aplicación deshabilitada. El workflow de staging propuesto ya no borra en el horario de respaldo.
+
+## Eliminación individual
+
+- Identificar la solicitud privada: usar --role=member|guard|admin y --key-type=uid|profile además de --id. Resolver la relación desde el padrón y Auth, nunca por nombre o por un ID que coincida en varias colecciones. Para un visitante se admite el identificador exacto de su excepción, sin rol. No escribir el RUT en una orden del chat.
+- Revisar el plan emitido por delete-personal-data.mjs. Aplicar sólo en aislamiento por ahora, con --preview=HUELLA --confirm=true --writers-stopped=true. Una ficha con turno abierto, publicación pendiente, UID ambiguo o configuración de Auth incompleta se detiene; no se elige arbitrariamente.
+- Se revocan y eliminan las credenciales Auth confirmadas y sólo se quitan la ficha, vínculo, estado y registros de asistencia e historial inequívocos de ese rol. Los IDs iguales en otros roles y las sesiones de asistencia de terceros se preservan. Las excepciones por RUT sin vínculo inequívoco, los eventos heredados sin rol y la evidencia administrativa quedan para revisión, no se borran por similitud. Conservar las referencias institucionales a turnos y los recibos de auditoría según la política aprobada; el CLI no anonimiza toda una historia de terceros.
+- Para visitas se quita sólo el ID autorizado, incluida su publicación pendiente cuando todavía esté en una cola de miembros o personal. Se preserva el estado de la credencial y los eventos de otras personas. Antes de realizar una supresión real, registrar una constancia privada y, al restaurar copias anteriores, reaplicar las solicitudes aprobadas antes de abrir accesos. La eliminación de una cuenta Auth no permite reconstruir su contraseña a partir del respaldo.
+
+## Automatización propuesta y resultados
+
+- Staging conserva un workflow separado que valida sus propias credenciales, crea un archivo cifrado, comprueba la restauración en emuladores y publica sólo el artefacto verificado. No se publicó ningún cambio del workflow durante OBJ-07.
+- Para principal se preparó backup-primary-task.ps1. Su modo WhatIf muestra la intención sin conectarse. Tras autorización, crear una tarea diaria con powershell.exe en un Windows que permanezca disponible (cuenta dedicada, sin privilegios de restauración o borrado, carpetas privadas y clave separada). Registrar el origen ControlSeguridadBackup y configurar notificaciones autorizadas de los eventos 7001 (éxito) y 7002 (fallo), más ausencia de éxito en 24 horas en el monitor que se apruebe. Probar primero en destino aislado. No se instaló la tarea, no se registró el origen de alertas, ni se habilitó ninguna facturación.
+- Objetivos de servicio: RTO de hasta 1 hora y RPO de hasta 24 horas. Ejecutar el simulacro con exp. de producción antes de certificar cualquiera. El simulacro demo mide la duración efectiva de restaurar, verificar vínculos, recrear cuentas bloqueadas y publicar la cola. Su ventana de pérdida es controlada (eventos posteriores al corte), no una medición de disponibilidad de producción.
+
+**Medición local (22 de diciembre):** 1,079 s en la última ejecución (1,223 s en la anterior), desde el inicio de la restauración hasta la comprobación de las 12 colecciones, tres cuentas de Auth recreadas desactivadas y una publicación pendiente recuperada. La falla simulada dejó una ventana de cinco minutos desde el último evento recuperable; un evento deliberadamente posterior al corte no reapareció. No acredita RTO ni RPO de Firebase principal.

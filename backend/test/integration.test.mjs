@@ -90,12 +90,13 @@ before(async () => {
       "stu-001": { token: "integration-static-token", createdAt: Date.now() }
     },
     guards: {
-      "guard-001": { name: "Guardia de Integración", pinHash: guardPinHash, authUid: guardAuth.uid, active: true }
+      "guard-001": { name: "Guardia de Integración", pinHash: guardPinHash, authUid: guardAuth.uid, active: true, rut: "99999999-9" }
     },
     admins: {
-      [adminAuth.uid]: { name: "Administrador de Integración", email: testEmail('admin.integration'), role: "admin", active: true }
+      [adminAuth.uid]: { name: "Administrador de Integración", email: testEmail('admin.integration'), role: "admin", authUid: adminAuth.uid, active: true }
     },
     portalProfiles: {
+      [adminAuth.uid]: { id: adminAuth.uid, role: 'admin', active: true },
       [guardAuth.uid]: { id: "guard-001", role: "guard", active: true }
     }
   });
@@ -149,7 +150,8 @@ async function loginAs(email) {
 }
 
 function signedQr(id, options = {}) {
-  const issuedAt = Date.now();
+  // Keep fixture issuance slightly behind the sibling Node server clock.
+  const issuedAt = Date.now() - 250;
   const payload = { v: 2, purpose: 'access', sub: id, iat: issuedAt, exp: issuedAt + 60000, nonce: crypto.randomBytes(16).toString('hex'), ...options };
   const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
   return `${encoded}.${crypto.createHmac('sha256', 'integration-qr-secret').update(encoded).digest('base64url')}`;
@@ -234,6 +236,73 @@ test('inicio de turno unico incluso mezclando portal y JWT; fuera de turno y des
   await getAuth(seedApp).updateUser(uid, { disabled: false });
 });
 
+test('OBJ-02: rol administrativo explícito, revocación y auditoría', async () => {
+  const db = getDatabase(seedApp), auth = getAuth(seedApp);
+  const email = testEmail('roles.explicit');
+  const password = 'IntegrationPass123!';
+  const { uid } = await auth.createUser({ email, password });
+  const headers = { 'x-portal-request': '1' };
+  const signin = () => request('/portal/login', { method: 'POST', headers, body: JSON.stringify({email,password}) });
+  await auth.setCustomUserClaims(uid, { admin: true });
+  await db.ref(`admins/${uid}`).set({ name: 'Prueba OBJ-02', role: 'admin', active: true });
+  assert.equal((await signin()).response.status, 403, 'ficha o claim sin vínculo');
+  await db.ref(`portalProfiles/${uid}`).set({ id: uid, role: 'admin', active: true });
+  assert.equal((await signin()).response.status, 403, 'falta vínculo inverso');
+  await db.ref(`admins/${uid}/authUid`).set('otra-identidad-sintetica');
+  assert.equal((await signin()).response.status, 403, 'vínculo inverso no coincide');
+  await db.ref(`admins/${uid}/authUid`).set(uid);
+  const authenticated = await loginAs(email);
+  assert.equal((await request('/portal/users', { headers: authenticated })).response.status, 200);
+  const admin = await loginAs(testEmail('admin.integration'));
+  const change = await request('/portal/users/' + uid, {method:'PATCH',headers:admin,body:JSON.stringify({active:false})});
+  assert.equal(change.response.status, 200);
+  assert.equal((await request('/portal/users', {headers:authenticated})).response.status, 401);
+  assert.equal((await request('/portal/me', {headers:admin})).response.status, 200, 'el administrador que revoca conserva acceso');
+  assert.equal((await auth.getUser(uid)).disabled, true);
+  assert.equal((await db.ref(`portalActiveSessions/${uid}`).get()).exists(), false);
+  const events = (await db.ref('adminAuditLog').orderByChild('entityId').equalTo(uid).get()).val() || {};
+  assert.ok(Object.values(events).some(event => event.action === 'portal.user.deactivate' && event.entityType === 'admin'));
+});
+
+test('credenciales personales de guardias y administradores', async () => {
+  const db = getDatabase(seedApp);
+  const auth = getAuth(seedApp);
+  const operator = await loginAs(testEmail('guard.integration'));
+  const shift = await request('/portal/guard/shift', { headers: operator });
+  if (!shift.body.active) {
+    assert.equal((await request('/portal/guard/shift/start', { method: 'POST', headers: operator, body: '{}' })).response.status, 201);
+  }
+  const operatorQr = await request('/portal/qr', { headers: operator });
+  assert.equal(operatorQr.response.status, 200);
+  assert.equal((await validate(operator, operatorQr.body.token)).body.reason, 'SELF_VALIDATION');
+  for (const role of ['guard', 'admin']) {
+    const email = testEmail('personal.' + role);
+    const { uid } = await auth.createUser({ email, password: 'IntegrationPass123!' });
+    await db.ref(`${role === 'guard' ? 'guards' : 'admins'}/${uid}`).set({ name: 'Personal de prueba', authUid: uid, active: true, role });
+    await db.ref(`portalProfiles/${uid}`).set({id:uid,role,active:true});
+    const holder = await loginAs(email);
+    const issued = await request('/portal/qr', { headers: holder });
+    assert.equal(issued.response.status, 200);
+    const payload = JSON.parse(Buffer.from(issued.body.token.split('.')[0], 'base64url'));
+    assert.equal(payload.exp - payload.iat, 60_000);
+    assert.equal(payload.subjectRole, role);
+    assert.equal((await validate(holder, issued.body.token)).response.status, 403);
+    // Even with a member record bearing the same ID, the authenticated role is retained.
+    await db.ref(`students/${uid}`).set({ name: 'Otro perfil', active: true });
+    const validated = await validate(operator, issued.body.token);
+    assert.equal(validated.response.status, 200);
+    assert.equal(validated.body.name, 'Personal de prueba');
+    assert.equal(validated.body.subjectRole, role);
+    assert.equal((await validate(operator, issued.body.token)).body.reason, 'qr already used');
+    const qrStatus = await request('/portal/qr/status', { method: 'POST', headers: holder, body: JSON.stringify({ token: issued.body.token }) });
+    assert.equal(qrStatus.body.renew, true);
+    assert.equal((await db.ref(`accessState/${uid}`).get()).exists(), false);
+    const next = await request('/portal/qr', { headers: holder });
+    await db.ref(`staffAccessState/${role}/${uid}/accessDisabled`).set(true);
+    assert.equal((await validate(operator, next.body.token)).body.reason, 'user disabled');
+  }
+});
+
 test('estudiante y profesor: aislamiento de QR, historial, administracion y renovacion', async () => {
   const db = getDatabase(seedApp);
   for (const kind of ['student', 'teacher']) {
@@ -248,8 +317,16 @@ test('estudiante y profesor: aislamiento de QR, historial, administracion y reno
     assert.equal((await validate(headers, signedQr(user.uid))).response.status, 403);
     const qr = await request('/portal/qr', { headers });
     assert.equal(qr.response.status, 200);
-    assert.equal(JSON.parse(Buffer.from(qr.body.token.split('.')[0], 'base64url')).sub, user.uid);
+    const issued = JSON.parse(Buffer.from(qr.body.token.split('.')[0], 'base64url'));
+    assert.equal(issued.sub, user.uid);
+    assert.equal(issued.exp - issued.iat, 60_000);
+    assert.equal(qr.body.expiresAt, issued.exp);
     const guard = await loginAs(testEmail('guard.integration'));
+    const shift = await request('/portal/guard/shift', { headers: guard });
+    if (!shift.body.active) {
+      const started = await request('/portal/guard/shift/start', { method: 'POST', headers: guard, body: '{}' });
+      assert.equal(started.response.status, 201);
+    }
     assert.equal((await validate(guard, qr.body.token)).response.status, 200);
     const status = await request('/portal/qr/status', { method: 'POST', headers, body: JSON.stringify({ token: qr.body.token }) });
     assert.equal(status.body.renew, true);
@@ -402,6 +479,42 @@ test('mantiene sesiones independientes entre pestañas del portal', async () => 
   assert.equal((await request('/portal/users', { headers: adminHeaders })).response.status, 200);
 });
 
+test('solo el último inicio de sesión válido queda activo para cada cuenta', async () => {
+  const email = testEmail('single.session');
+  const password = 'IntegrationPass123!';
+  const student = await getAuth(seedApp).createUser({ email, password });
+  await getDatabase(seedApp).ref('students/' + student.uid).set({ name: 'Sesión de prueba', active: true, tipoUsuario: 'estudiante' });
+
+  const login = (tab, input = password) => request('/portal/login', {
+    method: 'POST', headers: { 'x-portal-request': '1', 'x-portal-tab': tab },
+    body: JSON.stringify({ email, password: input })
+  });
+  const headersFor = (tab, result) => {
+    assert.equal(result.response.status, 200);
+    return { 'x-portal-request': '1', 'x-portal-tab': tab, cookie: result.response.headers.get('set-cookie').split(';')[0] };
+  };
+  const me = headers => request('/portal/me', { headers });
+  const first = headersFor('first-device', await login('first-device'));
+  assert.equal((await me(first)).response.status, 200);
+  assert.equal((await login('rejected-device', 'incorrect-password')).response.status, 401);
+  assert.equal((await me(first)).response.status, 200);
+
+  const second = headersFor('second-device', await login('second-device'));
+  const stale = await me(first);
+  assert.equal(stale.response.status, 401);
+  assert.equal(stale.body.reason, 'SESSION_REPLACED');
+  assert.equal((await me(second)).body.user.uid, student.uid);
+  assert.equal((await request('/portal/logout', { method: 'POST', headers: first, body: '{}' })).response.status, 200);
+  assert.equal((await me(second)).response.status, 200);
+
+  const tabs = ['parallel-a', 'parallel-b'];
+  const results = await Promise.all(tabs.map(tab => login(tab)));
+  const checks = await Promise.all(results.map((r, i) => me(headersFor(tabs[i], r))));
+  assert.deepEqual(checks.map(result => result.response.status).sort(), [200, 401]);
+  assert.equal(checks.find(result => result.response.status === 401).body.reason, 'SESSION_REPLACED');
+  assert.equal((await me(second)).response.status, 401);
+});
+
 test('registra excepciones manuales solo en turno y deja auditoria', async () => {
   const db = getDatabase(seedApp);
   const guard = await loginAs(testEmail('guard.integration'));
@@ -431,14 +544,15 @@ test('registra excepciones manuales solo en turno y deja auditoria', async () =>
   for (const headers of [guard, admin]) {
     const page = await request('/portal/history', { headers });
     assert.equal(page.response.status, 200);
-    const event = page.body.data.find(row => row.rut === '12345678-5');
+    const event = page.body.data.find(row => row.name === visit.name);
+    assert.equal(event?.rut, headers === admin ? '12345678-5' : '');
     assert.equal(event?.name, visit.name);
     assert.equal(event?.reason, visit.reason);
     assert.equal(event?.validationMode, 'manual');
     assert.equal(event?.accessType, 'entry');
     assert.equal(event?.registryStatus, 'unmatched');
     const filtered = await request('/portal/history?mode=manual&registry=unmatched&search=12.345.678-5', { headers });
-    assert.deepEqual(filtered.body.data.map(item => item.key), [event.key]);
+    assert.deepEqual(filtered.body.data.map(item => item.key), headers === admin ? [event.key] : []);
     const pdf = await fetch(baseUrl + '/portal/history.pdf?mode=manual&registry=unmatched', { headers });
     assert.equal(pdf.status, 200);
     assert.equal(Buffer.from(await pdf.arrayBuffer()).subarray(0, 5).toString(), '%PDF-');
@@ -655,9 +769,10 @@ test('el portal impide duplicados RUT y QR en ambos sentidos y admite a otra per
   const ambiguous = await register();
   assert.equal(ambiguous.response.status, 409);
   assert.equal(ambiguous.body.reason, 'ambiguous registry');
-  const page = await request('/portal/history?mode=manual&registry=matched&search=66666666-6', { headers: guard });
+  const page = await request('/portal/history?mode=manual&registry=matched&search=Persona%20de%20prueba', { headers: guard });
   assert.equal(page.body.data.length, 1);
   assert.equal(page.body.data[0].name, 'Persona de prueba');
+  assert.equal(page.body.data[0].rut, '');
 });
 
 test('historial paginado por turno excluye otros guardias y oculta datos de autenticación', async () => {
@@ -711,7 +826,7 @@ test('KPI de decisión HTTP en portería con credenciales sintéticas', async ()
       const start = performance.now();
       const result = await validate(headers, qr);
       samples[outcome].push(performance.now() - start);
-      assert.equal(result.response.status, expected);
+      assert.equal(result.response.status, expected, result.body.reason || result.body.error);
     }
   }
   for (const [outcome, values] of Object.entries(samples)) {
@@ -854,10 +969,17 @@ test('recuperación mediante Firebase Auth, cambio real, enlace de un uso y cier
   const reset = address => request('/portal/password-reset', {method:'POST',headers,body:JSON.stringify({email:address})});
   assert.equal((await request('/portal/password-reset', {method:'POST',body:'{}'})).response.status, 403);
   assert.equal((await reset('sin-arroba')).response.status, 400);
+  const disabledEmail = testEmail('disabled.recovery');
+  await getAuth(seedApp).createUser({ email: disabledEmail, password, disabled: true });
+  const disabled = await reset(disabledEmail);
   const unknown = await reset(testEmail('desconocida'));
   const known = await reset(' ' + email.toUpperCase() + ' ');
   assert.equal(known.response.status, 200);
-  assert.deepEqual(unknown.body,known.body);
+  assert.equal(unknown.response.status, 200);
+  assert.equal(disabled.response.status, 200);
+  assert.deepEqual(unknown.body, known.body);
+  assert.deepEqual(disabled.body, known.body);
+  assert.equal(known.response.headers.get('cache-control'), 'no-store');
   assert.doesNotMatch(JSON.stringify(known.body), /oobCode|https?:|@/);
   const authBase = 'http://' + process.env.FIREBASE_AUTH_EMULATOR_HOST;
   const inbox = await (await fetch(authBase + '/emulator/v1/projects/' + projectId + '/oobCodes')).json();
@@ -877,4 +999,57 @@ test('recuperación mediante Firebase Auth, cambio real, enlace de un uso y cier
   assert.equal((await login(newPassword)).response.status, 200);
   for (let i=0;i<2;i++) assert.equal((await reset(email)).response.status, 200);
   assert.equal((await reset(email)).response.status, 429);
+});
+
+test('OBJ-05: el portal ignora la identidad de guardia enviada en el cuerpo', async () => {
+  const guard = await loginAs(testEmail('guard.integration'));
+  const db=getDatabase(seedApp);
+  if (!(await request('/portal/guard/shift', {headers:guard})).body.active) {
+    assert.equal((await request('/portal/guard/shift/start',{method:'POST',headers:guard,body:'{}'})).response.status,201);
+  }
+  const register=body=>request('/portal/guard/exception',{method:'POST',headers:guard,
+    body:JSON.stringify({reason:'Verificación presencial',...body})});
+  const uid=(await db.ref('guards/guard-001/authUid').get()).val();
+  for(const body of [{name:'Otra persona',rut:'99.999.999-9',guardId:'otro',uid:'otro'},{userId:'guard-001'},{userId:uid}]){
+    const denied=await register(body);
+    assert.equal(denied.response.status,403);
+    assert.equal(denied.body.reason,'SELF_VALIDATION');
+    assert.equal(denied.body.error,'Otro guardia en turno debe autorizar tu ingreso.');
+  }
+  const audit=(await db.ref('adminAuditLog').orderByChild('entityId').equalTo('guard-001').get()).val()||{};
+  const all=Object.values(audit).filter(a=>a.metadata?.reason==='SELF_VALIDATION'&&a.metadata.validationMode==='manual');
+  assert.equal(all.length,3);
+  assert.ok(all.every(a=>a.actorId===uid&&a.authorized===false));
+  assert.equal(JSON.stringify(all).includes('99999999'),false);
+});
+
+test('OBJ-10: QR vinculado a sesión, reemplazo auditado y revocación explícita',async()=>{
+ const guard=await loginAs(testEmail('guard.integration'));
+ const memberEmail=testEmail('member.integration');
+ const first=await loginAs(memberEmail);
+ const one=await request('/portal/qr',{headers:first});
+ assert.equal(one.response.status,200);
+ const payload=JSON.parse(Buffer.from(one.body.token.split('.')[0],'base64url'));
+ assert.equal(payload.exp-payload.iat,60000);
+ assert.equal(typeof payload.binding.grant,'string');
+ assert.equal(JSON.stringify(payload).includes(first.cookie.split('=')[1]),false);
+ const fresh=await loginAs(memberEmail);
+ assert.equal((await validate(guard,one.body.token)).body.reason,'QR_REVOKED');
+ const two=await request('/portal/qr',{headers:fresh});
+ assert.equal(two.response.status,200);
+ const revoke=await request('/portal/qr/revoke',{ method:'POST',headers:fresh,body:'{}' });
+ assert.equal(revoke.response.status,200);
+ assert.equal((await validate(guard,two.body.token)).body.reason,'QR_REVOKED');
+ const three=await request('/portal/qr',{headers:fresh});
+ assert.equal(three.response.status,200);
+ assert.equal((await request('/portal/logout',{ method:'POST',headers:fresh,body:'{}' })).response.status,200);
+ assert.equal((await validate(guard,three.body.token)).body.reason,'QR_REVOKED');
+ const actor=await loginAs(testEmail('admin.integration'));
+ const issued=await request('/portal/student-qr/'+payload.sub,{method:'POST',headers:actor,body:JSON.stringify({reason:'Reposición de demostración'})});
+ assert.equal(issued.response.status,200);
+ const audits=(await getDatabase(seedApp).ref('adminAuditLog').orderByChild('entityId').equalTo(payload.sub).get()).val()||{};
+ assert.ok(Object.values(audits).some(a=>a.action==='portal.qr.replacement'&&a.metadata.reason==='Reposición de demostración'));
+ assert.doesNotMatch(JSON.stringify(audits),new RegExp(issued.body.token.split('.')[1]));
+ await request('/portal/logout',{method:'POST',headers:actor,body:'{}'});
+ assert.equal((await validate(guard,issued.body.token)).body.reason,'QR_REVOKED');
 });

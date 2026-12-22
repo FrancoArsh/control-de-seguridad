@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { cert, initializeApp, deleteApp } from 'firebase-admin/app';
 import { getDatabase } from 'firebase-admin/database';
+import { assertApiOnly } from './rules-policy.mjs';
 
 // Explicit target and credential project prevent accidental production deployment.
 const projectId = 'control-seguridad-staging';
@@ -28,7 +29,7 @@ desired.rules.privacyTestRuns = {
     adminAuditLog: { '.indexOn': ['entityId'] }
   }
 };
-if (desired.rules['.read'] !== false || desired.rules['.write'] !== false) throw new Error('Default deny required.');
+assertApiOnly(desired);
 const app = initializeApp({ projectId, databaseURL, credential: cert(serviceAccount) }, 'staging-rules');
 try {
   const db = getDatabase(app);

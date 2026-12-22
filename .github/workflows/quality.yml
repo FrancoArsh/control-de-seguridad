@@ -2,9 +2,9 @@ name: Quality and security checks
 
 on:
   push:
-    branches: [main, 'feature/**']
+    branches: [main, 'feature/**', deploy/render-firebase]
   pull_request:
-    branches: [main]
+    branches: [main, deploy/render-firebase]
 
 permissions:
   contents: read

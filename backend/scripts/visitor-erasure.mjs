@@ -1,4 +1,5 @@
-export async function eraseVisitor(app, root, id, apply) {
+import { sha,ok } from './backup-model.mjs';
+export async function eraseVisitor(app, root, id, apply, options = {}) {
   if (!/^manual-[a-f0-9]{64}$/.test(id)) throw new Error("Identificador de visita inválido.");
   // Attendance is partitioned by session. A history record may already have expired.
   const url = new URL(app.options.databaseURL);
@@ -48,10 +49,21 @@ export async function eraseVisitor(app, root, id, apply) {
     updates["accessState/" + state.key + "/_pendingAccess"] = null;
     counts.accessState++;
   });
+  // Use the existing staff status index and preserve the member's credential state.
+  await Promise.all(['guard','admin'].map(async role => {
+    const staff = await root.child("staffAccessState").child(role).orderByChild("_pendingAccess/status").equalTo("pending").get();
+    staff.forEach(state => {
+      if (state.child("_pendingAccess/kind").val() !== "manual" || state.child("_pendingAccess/event/id").val() !== id) return;
+      updates["staffAccessState/" + role + "/" + state.key + "/_pendingAccess"] = null;
+      counts.accessState++;
+    });
+  }));
+  const plan=sha({project:options.projectId||app.options.projectId,id,paths:Object.keys(updates).sort()});
+  if(apply&&options.projectId)ok(options.expected===plan,"La vista previa no coincide");
   if (apply && Object.keys(updates).length) {
     const key = root.child("adminAuditLog").push().key;
     updates["adminAuditLog/" + key] = { action: "visitor_data.delete", timestamp: Date.now(), counts };
     await root.update(updates);
   }
-  return { ok: true, mode: apply ? "apply" : "preview", scope: "live-visitor-records", counts };
+  return { ok: true, mode: apply ? "apply" : "preview", scope: "live-visitor-records", plan, counts };
 }

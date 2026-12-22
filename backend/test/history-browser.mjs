@@ -13,11 +13,22 @@ await new Promise(resolve => server.once('listening', resolve));
 let browser;
 try {
   for (const engine of (process.env.TEST_BROWSERS || 'chromium,firefox,webkit').split(',')) {
-  browser = await engines[engine].launch({ headless: true });
+  browser = await engines[engine].launch({
+    headless: true,
+    ...(engine === 'chromium' && process.env.TEST_CHROMIUM_PATH ? { executablePath: process.env.TEST_CHROMIUM_PATH } : {})
+  });
   for (const [width, height] of [[320, 568], [390, 844], [768, 1024], [1366, 900], [844, 390]]) {
     console.log(`RUN ${engine} ${width}x${height}`);
     const page = await browser.newPage({ viewport: { width, height } });
     let role = 'admin', signedIn = true, validations = 0, shiftOpen = false;
+    let demoAccount, reportCalls = 0, refreshedRoster = false;
+    await page.addInitScript(() => {
+      const set = window.setTimeout.bind(window);
+      window.setTimeout = (handler, delay, ...args) => {
+        if (delay === 45000) window.fireGuardRefresh = () => handler(...args);
+        return set(handler, delay, ...args);
+      };
+    });
     // Wait on the portal's own controls, independently of optional remote pictures.
     page.setDefaultTimeout(30000);
     const openPortal = url => page.goto(url, { waitUntil: 'domcontentloaded' });
@@ -27,7 +38,16 @@ try {
       if (url.hostname !== '127.0.0.1') return route.abort();
       if (url.pathname === '/portal/me') return route.fulfill(signedIn ? { json: { user: { id: role, uid: role, name: 'Persona de prueba con nombre extenso', role } } } : { status: 401, json: { error: 'Inicia sesion' } });
       if (url.pathname === '/portal/summary') return route.fulfill({ json: { insideCount: 42, guardCounts: { total: 11, active: 10, inactive: 1 } } });
-      if (url.pathname === '/portal/guard-report') return route.fulfill({ json: { guardCounts: { total: 11, active: 10, inactive: 1 }, data: [{ id: 'guard', name: url.searchParams.has('cursor') ? 'Segundo turno' : 'Primer turno', shiftId: 'shift', startTimestamp: 1000, approvedAccesses: 12, rejectedAccesses: 1, totalAccesses: 13, countsComplete: url.searchParams.has('cursor') }], nextCursor: url.searchParams.has('cursor') ? null : 'guard-cursor' } });
+      if (url.pathname === '/portal/logout') return route.fulfill({ json: { ok: true } });
+      if (url.pathname === '/portal/guards') return route.fulfill({ json: { data: [
+        { id: 'guard-active', name: 'Guardia en turno', activeShift: { startTimestamp: 2000 } },
+        { id: 'guard-older', name: refreshedRoster ? 'Guardia actualizado' : 'Guardia de turno antiguo', activeShift: { id: 'old', startTimestamp: 500 } },
+        { id: 'guard-idle', name: 'Guardia sin turno', activeShift: null },
+      ] } });
+      if (url.pathname === '/portal/guard-report') { reportCalls++; return route.fulfill({ json: { guardCounts: { total: 11, active: 10, inactive: 1 }, data: [{ id: 'guard', name: url.searchParams.has('cursor') ? 'Segundo turno' : 'Primer turno', shiftId: 'shift', startTimestamp: 1000, approvedAccesses: 12, rejectedAccesses: 1, totalAccesses: 13, countsComplete: url.searchParams.has('cursor') }, ...(!url.searchParams.has('cursor') ? [
+        { id: 'guard-active', name: 'Guardia en turno', shiftId: 'active-shift', shiftActive: true, startTimestamp: 2000, approvedAccesses: 1, rejectedAccesses: 0, totalAccesses: 1 },
+        { id: 'guard-idle', name: 'Guardia sin turno', shiftActive: false, approvedAccesses: 0, rejectedAccesses: 0, totalAccesses: 0 },
+      ] : [])], nextCursor: url.searchParams.has('cursor') ? null : 'guard-cursor' } }); }
       if (url.pathname === '/portal/guard/shift/start') {
         shiftOpen = true;
         return route.fulfill({ json: { ok: true } });
@@ -37,9 +57,18 @@ try {
         return route.fulfill({ status: 409, json: { ok: false, reason: 'ambiguous registry' } });
       }
       if (url.pathname === '/portal/guard/exception') return route.fulfill({ json: { ok: true, accessType: 'entry', name: 'Sofía', tipoUsuario: 'En padrón · Docente' } });
+      if (url.pathname === '/portal/users' && route.request().method() === 'POST') {
+        const { demonstration, name } = route.request().postDataJSON();
+        demoAccount = { id: 'member-demo', uid: 'uid-demo', name, role: 'member', active: true, demonstration };
+        return route.fulfill({ status: 201, json: { user: demoAccount } });
+      }
       if (url.pathname === '/portal/users') return route.fulfill({ json: { data: [{ id: 'member-1', uid: 'uid-1', name: '<b>Nombre literal</b>', email: 'example@example.test', role: 'member', active: true, rut: '12345678-5' },
-        { id: 'member-2', uid: 'uid-2', name: 'Otro perfil', role: 'member', active: false }] } });
-      if (url.pathname === '/portal/student-qr/member-1') return route.fulfill({ json: { name: '<b>Nombre literal</b>', qrDataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5HkAAAAASUVORK5CYII=', serverTime: Date.now() - 3600000, expiresAt: Date.now() - 3600000 + 1200 } });
+        { id: 'member-2', uid: 'uid-2', name: 'Otro perfil', role: 'member', active: false }, ...(demoAccount ? [demoAccount] : [])] } });
+      if (url.pathname === '/portal/student-qr/member-1') {
+        assert.equal(route.request().method(), 'POST');
+        assert.equal(route.request().postDataJSON().reason, 'Reposición de prueba');
+        return route.fulfill({ json: { name: '<b>Nombre literal</b>', qrDataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5HkAAAAASUVORK5CYII=', serverTime: Date.now() - 3600000, expiresAt: Date.now() - 3600000 + 1200 } });
+      }
       if (url.pathname === '/validate') {
         const { qr } = route.request().postDataJSON();
         if (qr === 'synthetic-test-token') return route.abort();
@@ -93,9 +122,14 @@ try {
     assert.match(await page.locator('#history-count').innerText(), /Página 1/);
     assert.deepEqual(errors, []);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
-    await fs.mkdir('output/history-qa', { recursive: true });
-    await page.screenshot({ path: `output/history-qa/${engine}-history-${width}.png`, fullPage: true });
+    if (process.env.QA_SCREENSHOT_DIR) {
+      await fs.mkdir(process.env.QA_SCREENSHOT_DIR, { recursive: true });
+      await page.screenshot({ path: [process.env.QA_SCREENSHOT_DIR, engine+'-history-'+width+'.png'].join('/'), fullPage: true });
+    }
     await page.evaluate(() => { location.hash = '#users'; });
+    await page.locator('#user-rows').getByText('Nombre literal').waitFor();
+    assert.equal(await page.locator('#user-rows').getByText('Otro perfil').count(),0);
+    await page.locator('#user-state').selectOption('all');
     await page.locator('#user-rows').getByText('Otro perfil').waitFor();
     assert.equal(await page.locator('[data-qr-id]').count(), 1);
     await page.locator('#user-state').selectOption('missing');
@@ -104,6 +138,7 @@ try {
     await page.locator('#user-filter').fill('12.345.678-5');
     assert.equal(await page.locator('#user-rows tr').count(), 1);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    page.once('dialog', dialog => dialog.accept('Reposición de prueba'));
     await page.locator('[data-qr-id]').click();
     await page.locator('#admin-qr-image').waitFor();
     assert.equal(await page.locator('#admin-qr-title').textContent(), '<b>Nombre literal</b>');
@@ -112,16 +147,47 @@ try {
     assert.ok(await page.locator('#admin-qr-image').isHidden());
     await page.locator('#admin-qr-close').click();
     assert.equal(await page.locator('#admin-qr-image').getAttribute('src'), null);
+    await page.locator('#user-name').fill('Persona de demostración');
+    await page.locator('#user-rut').fill('12.345.678-5');
+    await page.locator('#user-email').fill('demo@example.test');
+    await page.locator('#user-password').fill('Synthetic Fixture 31');
+    assert.equal(await page.locator('#user-demonstration').isChecked(), false);
+    await page.locator('#user-demonstration').check();
+    await page.locator('#user-form button[type=submit]').click();
+    await page.waitForFunction(() => document.querySelector('#user-form-status').textContent.includes('creado correctamente'));
+    assert.equal(demoAccount.demonstration, true);
+    await page.locator('#user-filter').fill('');
+    await page.locator('#user-state').selectOption('demo');
+    await page.locator('#user-rows').getByText('Persona de demostración').waitFor();
+    assert.equal(await page.locator('#user-rows').getByText('Nombre literal').count(), 0);
     await page.evaluate(() => { location.hash = '#guards'; });
     await page.locator('#guard-rows').getByText('Primer turno', { exact: false }).waitFor();
     assert.equal(await page.locator('#guard-stats .stat strong').first().textContent(), '11');
+    await page.locator('#guard-active-rows').getByText('Guardia en turno').waitFor();
+    await page.locator('#guard-idle-rows').getByText('Guardia sin turno').waitFor();
+    assert.equal(await page.locator('#guard-rows').getByText('Guardia sin turno').count(), 0);
     assert.match(await page.locator('#guard-count').innerText(), /Conteo parcial/);
     await page.locator('#guard-next').click();
     await page.locator('#guard-rows').getByText('Segundo turno', { exact: false }).waitFor();
+    assert.ok(await page.locator('#guard-idle-group').isHidden());
+    await page.locator('#guard-active-rows').getByText('Guardia en turno').waitFor();
+    await page.locator('#guard-active-rows').getByText('Guardia de turno antiguo').waitFor();
+    assert.match(await page.locator('#guard-active-note').innerText(), /conteo no disponible/);
     assert.ok(await page.locator('#guard-next').isDisabled());
+    const reportCountBeforePoll = reportCalls;
+    refreshedRoster = true;
+    await page.evaluate(() => window.fireGuardRefresh());
+    await page.locator('#guard-active-rows').getByText('Guardia actualizado').waitFor();
+    assert.equal(reportCalls, reportCountBeforePoll);
+    assert.match(await page.locator('#guard-count').innerText(), /2/);
     await page.locator('#guard-prev').click();
     await page.locator('#guard-rows').getByText('Primer turno', { exact: false }).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    await page.evaluate(() => document.querySelector('#logout').click());
+    await page.locator('#login').waitFor();
+    for (const id of ['guard-rows', 'guard-active-rows', 'guard-idle-rows', 'guard-stats', 'guard-count', 'guard-active-note']) {
+      assert.equal(await page.locator('#'+id).textContent(), '');
+    }
     role = 'guard';
     await openPortal(`http://127.0.0.1:${server.address().port}/portal.html?role=guard#inicio`);
     await page.locator('#shift-title').getByText('Turno cerrado').waitFor();
@@ -150,18 +216,23 @@ try {
     await page.waitForFunction(() => document.getElementById('scan-result').textContent.includes('Sin confirmación'));
     assert.notEqual(await page.locator('#scan-result').getAttribute('data-ok'), 'true');
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
-    await page.screenshot({ path: `output/history-qa/${engine}-guard-${width}.png`, fullPage: true });
+    if (process.env.QA_SCREENSHOT_DIR) {
+      await fs.mkdir(process.env.QA_SCREENSHOT_DIR, { recursive: true });
+      await page.screenshot({ path: [process.env.QA_SCREENSHOT_DIR, engine+'-guard-'+width+'.png'].join('/'), fullPage: true });
+    }
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.locator('#scan-view').waitFor();
     await page.evaluate(() => {
       window.cameraStopped = 0;
+      window.cameraStarted = 0;
       window.Html5Qrcode = class {
-        async start(camera, config, callback) { window.decodeFrame = callback; await new Promise(resolve => setTimeout(resolve, 300)); }
+        async start(camera, config, callback) { window.cameraStarted++; window.decodeFrame = callback; await new Promise(resolve => setTimeout(resolve, 450)); }
         async stop() { window.cameraStopped++; }
       };
     });
     if (await page.evaluate(() => Boolean(navigator.mediaDevices?.getUserMedia))) {
       await page.locator('#start-camera').click();
+      await page.waitForFunction(() => window.cameraStarted === 1);
       await page.evaluate(() => { location.hash = '#history'; });
       await page.waitForFunction(() => window.cameraStopped === 1);
       await page.evaluate(() => { location.hash = '#scan'; });
@@ -189,13 +260,30 @@ try {
     }
     role = 'member';
     const serverTime = Date.now() - 3600000;
-    await page.route('**/portal/qr', route => route.fulfill({ json: {
-      token: 'synthetic', serverTime, expiresAt: serverTime + 60000,
-      qrDataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5HkAAAAASUVORK5CYII='
-    } }));
+    let issuedQr = 0, allowRenewal;
+    const renewalGate = new Promise(resolve => { allowRenewal = resolve; });
+    await page.route('**/portal/qr/status', route => route.fulfill({ json: { renew: false } }));
+    await page.route('**/portal/qr', async route => {
+      issuedQr++;
+      if (issuedQr > 1) await renewalGate;
+      return route.fulfill({ json: {
+        token: 'synthetic-' + issuedQr, serverTime, expiresAt: serverTime + (issuedQr === 1 ? 1800 : 60000),
+        qrDataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5HkAAAAASUVORK5CYII='
+      } });
+    });
     await openPortal(`http://127.0.0.1:${server.address().port}/portal.html?role=member#history`);
     await page.locator('#my-qr').waitFor();
-    assert.match(await page.locator('#qr-expiry').textContent(), /Válido por (59|60) segundos/);
+    assert.match(await page.locator('#qr-seconds').textContent(), /^[12] s$/);
+    assert.equal(await page.locator('#qr-countdown').getAttribute('data-urgency'), 'now');
+    const initialProgress = await page.locator('#qr-progress').evaluate(progress => progress.value);
+    await page.waitForFunction(initial => document.querySelector('#qr-progress').value < initial - 5, initialProgress);
+    await page.locator('#my-qr').waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('#my-qr').getAttribute('src'), null);
+    allowRenewal();
+    await page.locator('#my-qr').waitFor();
+    assert.ok(issuedQr >= 2);
+    assert.match(await page.locator('#qr-seconds').textContent(), /^(59|60) s$/);
+    assert.equal(await page.locator('#qr-countdown').getAttribute('data-urgency'), 'normal');
     assert.ok(await page.locator('#history-view').isHidden());
     assert.equal(await page.locator('#nav a').count(), 1);
     signedIn = false;

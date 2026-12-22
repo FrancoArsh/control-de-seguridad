@@ -2,6 +2,12 @@
 
 La entrada `/` presenta el portal con correo y contraseña. Cada pestaña del portal identifica su sesión mediante `X-Portal-Tab`. La cookie usa `HttpOnly` y `SameSite=Strict`. En staging y producción se exige además `Secure` y se necesita HTTPS. El JavaScript del portal no puede leer el valor de la cookie.
 
+## Una sesion activa por cuenta
+
+El ultimo inicio de sesion correcto reemplaza al anterior, incluso si se hace en otra pestana. Las cuentas diferentes conservan sesiones independientes. Firebase Realtime Database guarda un identificador activo por UID y el servidor lo comprueba al recibir cada solicitud autenticada. Un intento con contrasena incorrecta no reemplaza la sesion activa.
+
+El dispositivo anterior pierde acceso en la siguiente solicitud. Si deja el portal visible sin interactuar, la comprobacion automatica se ejecuta cada 30 segundos. Si estaba en segundo plano o sin conexion, se comprueba al volver o al reconectar. Al desplegar esta version, las sesiones previas sin identificador activo deberan iniciar sesion nuevamente. Esta medida evita el uso simultaneo; no impide compartir la contrasena o volver a iniciar sesion con ella.
+
 ## Configuración de Firebase Authentication
 
 1. Activar el proveedor **Correo electrónico/contraseña** en Firebase Authentication.
@@ -28,7 +34,7 @@ La entrada `/` presenta el portal con correo y contraseña. Cada pestaña del po
 - Administración puede listar y crear perfiles desde `/portal/users`. La contraseña inicial requiere al menos 12 caracteres. El RUT es obligatorio al registrar o editar un perfil. Se valida el dígito verificador y se controla la duplicidad entre perfiles. Los registros anteriores sin RUT siguen disponibles y se pueden localizar con el filtro «Sin RUT registrado».
 - El rol `member` agrupa estudiantes y docentes. El tipo de persona que figura en el historial es independiente de los permisos de la cuenta.
 - `PATCH /portal/users/{role}/{id}/profile` permite corregir nombre, RUT, sede y tipo. `PATCH /portal/users/{uid}` activa o desactiva el acceso. Al desactivar desde el portal se cambia la versión de sesión, de modo que las cookies anteriores siguen inválidas al reactivar.
-- Las sesiones duran hasta seis horas. El servidor conserva un resumen criptográfico de cada cookie y revisa la cuenta, el rol y el perfil. La recuperación en `/portal/password-reset` se realiza por correo mediante Firebase Authentication. La respuesta es genérica para cuentas inexistentes o deshabilitadas. El portal informa por separado los límites de solicitudes y los errores de servicio. Tras cambiar la contraseña se revisa la vigencia de las sesiones anteriores en la siguiente petición. El PIN quedó retirado del portal.
+- Las sesiones duran hasta seis horas. El servidor conserva un resumen criptográfico de cada cookie y revisa la cuenta, el rol y el perfil. La recuperación en `/portal/password-reset` se realiza por correo mediante Firebase Authentication. La respuesta es genérica para cuentas inexistentes o deshabilitadas. El portal limita por dirección IP y por correo (contadores en memoria) e informa los límites locales y las caídas del servicio sin revelar rechazos de Firebase ligados al destinatario. Se mantiene el enlace de un solo uso administrado por Firebase. Tras cambiar la contraseña se revisa la vigencia de las sesiones anteriores en la siguiente petición. El PIN quedó retirado del portal.
 - El filtro «Cuentas de demostración» se aplica inicialmente al administrador marcado para la demostración. Es un filtro visual. El administrador conserva sus permisos y puede consultar otros registros. No compartir la cuenta ni exhibir información de terceros.
 - Las rutas de escritura antiguas responden 410. Para editar perfiles se utiliza el portal. Los enlaces HTML anteriores redirigen a `/portal.html`.
 - La configuración de la nube se describe en [Despliegue en Render](defensa-render.md).
@@ -56,7 +62,7 @@ La excepción comprueba el dígito verificador y consulta los índices de `rut` 
 | Más de una credencial activa o consulta que alcanza el límite de tres perfiles por formato y colección | Se bloquea la excepción y se solicita revisión del padrón. |
 | Falla la consulta del padrón | El portal informa que no se pudo confirmar el ingreso. Se debe revisar el historial antes de repetir. |
 
-Cuando hay una credencial activa única, los dos métodos usan la misma transacción en `accessState/{id}`. `lastManualTimestamp` controla la espera sin atribuir el uso del QR al titular. Una lectura bloqueada por la espera no consume el código. El identificador de la excepción y su asistencia siguen separados del identificador del titular. Cada persona diferente puede pasar de inmediato. El lector automático mantiene visible el resultado durante 1,5 segundos.
+Cuando hay una credencial activa única, ambos métodos usan la misma transacción de la persona, en `accessState/{id}` o `staffAccessState/{rol}/{id}`. Ver [modelo OBJ-06](access-dedup-obj06.md). `lastManualTimestamp` controla la espera sin atribuir el uso del QR al titular. Una lectura bloqueada por la espera no consume el código. El identificador de la excepción y su asistencia siguen separados del identificador del titular. Cada persona diferente puede pasar de inmediato. El lector automático mantiene visible el resultado durante 1,5 segundos.
 
 Si falla la publicación del evento, el servidor conserva `_pendingAccess`. La recuperación usa el mismo identificador del evento y comprueba que siga pendiente antes de retirarlo. Una eliminación autorizada de visitas con los escritores detenidos contempla también las excepciones aún en cola. Se preservan la cuenta, el control de reutilización QR y el estado de los demás usuarios.
 
@@ -82,3 +88,9 @@ Desde `backend`, con Node.js 22, dependencias instaladas, Firebase CLI y Java di
 Las pruebas de navegador utilizan Playwright y sus motores instalados. Si se usa una instalación externa, `PLAYWRIGHT_MODULES` apunta al directorio de módulos y `PLAYWRIGHT_BROWSERS_PATH` al de navegadores. La prueba de carga se activa para una ejecución de `npm run emulator:test` con `RUN_PEAK_TEST=1`, `PEAK_SAMPLE_MOVEMENTS=396` y `PEAK_SPEEDUP=60`. Simula una hora en un minuto y mide la respuesta HTTP local. La comprobación de la lectura física requiere una cámara y medición desde la presentación del QR hasta la decisión visible.
 
 La API en modo de prueba solo arranca con Auth y RTDB locales, proyecto y espacio de datos con prefijo `demo-`. Se limita a `127.0.0.1`. Los comandos de prueba crean datos desechables. Antes de desplegar se deben verificar los índices de `database.rules.json` en el ambiente de destino, incluidos `rut` y `_pendingAccess/event/id`, y confirmar la configuración HTTPS. La ejecución local no despliega reglas.
+
+### Credencial en pantalla
+- Estudiantes, profesores, guardias y administradores pueden presentar su QR personal. Solo un guardia en turno valida el acceso y no puede validar su propia credencial. La credencial de personal no habilita un turno ni cambia los permisos de la cuenta.
+- El portal conserva la vigencia original de 60 segundos en la configuración predeterminada (`QR_TTL_MS`). El reloj del navegador no determina la vigencia: la valida el servidor.
+- La pantalla muestra segundos, una barra y avisos de renovación. Retira la imagen al vencer y solicita otra sin intervención; se oculta sin conexión o al salir de la vista. Se conserva el consumo de un solo uso.
+- Una captura puede utilizarse antes de que se consuma o venza el código. La aplicación web no puede impedir fotografías ni confirmar por sí sola quién sostiene el teléfono.

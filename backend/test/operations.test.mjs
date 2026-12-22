@@ -6,6 +6,8 @@ import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { initializeApp, deleteApp } from "firebase-admin/app";
 import { getDatabase } from "firebase-admin/database";
+import { getAuth } from "firebase-admin/auth";
+import { decryptBackup } from "../scripts/backup-crypto.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const projectId = 'demo-operations-' + process.pid + '-' + Date.now().toString(36);
@@ -18,14 +20,16 @@ let seedApp;
 function runScript(script, args, extraEnv = {}) {
   const backupKey = extraEnv.BACKUP_ENCRYPTION_KEY || process.env.TEST_BACKUP_KEY || "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [path.join(root, "scripts", script), ...args], {
+    const explicit = ["backup-rtdb.mjs","restore-rtdb.mjs","retention-rtdb.mjs","delete-personal-data.mjs"].includes(script) ? ["--project="+projectId] : [];
+    if(script==="restore-rtdb.mjs") explicit.push("--source-project="+projectId);
+    const child = spawn(process.execPath, [path.join(root, "scripts", script), ...explicit, ...args], {
       cwd: root,
       env: {
         ...process.env,
         FIREBASE_SERVICE_ACCOUNT: '', GOOGLE_APPLICATION_CREDENTIALS: '',
         FIREBASE_DATABASE_EMULATOR_HOST: emulatorHost,
         FIREBASE_DATABASE_URL: databaseUrl,
-        GCLOUD_PROJECT: projectId,
+        GCLOUD_PROJECT: projectId, GOOGLE_CLOUD_PROJECT: projectId,
         BACKUP_ENCRYPTION_KEY: backupKey,
         ...extraEnv
       },
@@ -59,17 +63,28 @@ before(async () => {
       active: { expiresAt: Date.now() + 60000, usedAt: Date.now() }
     }
   });
-  await fs.rm(outputDir, { recursive: true, force: true });
+  const rules = await fs.readFile(path.join(root,"database.rules.json"),"utf8");
+  const response = await fetch(databaseUrl.replace("?","/.settings/rules.json?"), {method:"PUT",headers:{Authorization:"Bearer owner","Content-Type":"application/json"},body:rules});
+  assert.equal(response.status,200);
+  await fs.mkdir(outputDir,{recursive:true});
 });
 
 after(async () => {
-  await fs.rm(outputDir, { recursive: true, force: true });
+  const target=path.resolve(outputDir);
+  assert.equal(path.dirname(target),path.join(root,".tmp"));
+  assert.match(path.basename(target),/^demo-operations-[\w-]+$/);
+  await fs.rm(target, { recursive: true, force: true });
   if (seedApp) {
     try { await getDatabase(seedApp).ref().remove(); }
     finally { await deleteApp(seedApp); }
   }
 });
 
+async function applyRestore(file){
+  const args=['--file='+file,'--replace=true'];
+  const preview=await runScript('restore-rtdb.mjs',args);
+  return runScript('restore-rtdb.mjs',[...args,'--apply=true','--writers-stopped=true','--preview='+preview.plan]);
+}
 test("genera respaldo con secretos redactados", async () => {
   const result = await runScript("backup-rtdb.mjs", [
     `--output=${outputDir}`,
@@ -77,7 +92,7 @@ test("genera respaldo con secretos redactados", async () => {
   ]);
   assert.equal(result.ok, true);
   assert.equal(result.redacted, true);
-  const backup = JSON.parse(await fs.readFile(path.join(outputDir, "integration-backup.json"), "utf8"));
+  const backup = decryptBackup(JSON.parse(await fs.readFile(path.join(outputDir, "integration-backup.json"), "utf8")), "0123456789abcdef".repeat(4));
   assert.equal(backup.collections.accessHistory.old.token, "[REDACTED]");
   assert.equal(backup.collections.accessHistory.recent.authorized, true);
 
@@ -95,7 +110,7 @@ test("restaura datos y perfiles, excluyendo sesiones y secretos regenerables", a
   const file = path.join(outputDir, "complete-restore.json");
   await runScript("backup-rtdb.mjs", [`--output=${outputDir}`, "--file=complete-restore.json"]);
   await db.ref().set({ marker: "cleared" });
-  const applied = await runScript("restore-rtdb.mjs", [`--file=${file}`, "--apply=true"]);
+  const applied = await applyRestore(file);
   assert.equal(applied.mode, "apply");
   assert.equal((await db.ref("admins/admin-1/role").once("value")).val(), "admin");
   assert.equal((await db.ref("portalProfiles/user-1/role").once("value")).val(), "member");
@@ -137,7 +152,7 @@ test("restaura un respaldo cifrado aplicado y rechaza clave o contenido alterado
   assert.equal(created.encrypted, true);
   await db.ref().set({ marker: "cleared-before-restore" });
   const startedAt = Date.now();
-  const applied = await runScript("restore-rtdb.mjs", [`--file=${file}`, "--apply=true"]);
+  const applied = await applyRestore(file);
   const durationMs = Date.now() - startedAt;
   assert.equal(applied.mode, "apply");
   assert.equal((await db.ref("students/encrypted-student/name").get()).val(), "Restaurado cifrado");
@@ -162,14 +177,14 @@ test("retención opera en preview y luego aplica el borrado", async () => {
   await db.ref("accessHistory/old").set({ timestamp: oldTimestamp, token: "sensitive-token" });
   await db.ref("dynamicQrNonces/expired").set({ expiresAt: Date.now() - 1000, usedAt: oldTimestamp });
   await db.ref("dynamicQrNonces/active").set({ expiresAt: Date.now() + 60000, usedAt: Date.now() });
-  const preview = await runScript("retention-rtdb.mjs", ["--retention-days=90"]);
+  const preview = await runScript("retention-rtdb.mjs", []);
   assert.equal(preview.mode, "preview");
   assert.equal(preview.affected.dynamicQrNonces, 1);
   assert.equal(preview.affected.accessHistory, 1);
 
   assert.ok((await db.ref("accessHistory/old").once("value")).exists());
 
-  const applied = await runScript("retention-rtdb.mjs", ["--retention-days=90", "--apply=true"]);
+  const applied = await runScript("retention-rtdb.mjs", ["--apply=true","--as-of="+preview.asOf,"--preview="+preview.plan,"--writers-stopped=true"]);
   assert.equal(applied.mode, "apply");
   assert.equal((await db.ref("accessHistory/old").once("value")).exists(), false);
   assert.equal((await db.ref("accessHistory/recent").once("value")).exists(), true);
@@ -202,21 +217,25 @@ test("eliminación individual de visita conserva a terceros y es repetible", asy
     event: { id: visitor, name: "Persona sintética", rut: "RUT de prueba" } } };
   fixture["accessState/other-member"] = { ...memberState, _pendingAccess: { kind: "manual", status: "pending",
     event: { id: other, name: "Otra persona" } } };
+  const matchedStaff = 'staffAccessState/admin/staff-member';
+  fixture[matchedStaff] = { ...memberState, _pendingAccess: { kind: 'manual', status: 'pending', event: { id: visitor } } };
+  fixture['staffAccessState/guard/other-staff'] = { ...memberState, _pendingAccess: { kind: 'manual', status: 'pending', event: { id: other } } };
   await db.ref().update(fixture);
   const previousBackup = await runScript("backup-rtdb.mjs", [
     "--output=" + outputDir, "--file=before-erasure.json", "--encrypt=true"
   ]);
   assert.equal(previousBackup.encrypted, true);
   const call = (...flags) => runScript("delete-personal-data.mjs", ["--id=" + visitor, ...flags]);
-  const expected = { accessHistory: 1, adminAuditLog: 1, attendanceSessions: 2, accessState: 2 };
+  const applyErase=async()=>call("--writers-stopped=true","--confirm=true","--preview="+(await call()).plan);
+  const expected = { accessHistory: 1, adminAuditLog: 1, attendanceSessions: 2, accessState: 3 };
   assert.deepEqual((await call()).counts, expected);
   await assert.rejects(call("--confirm=true"), /writers-stopped/);
-  assert.deepEqual((await call("--writers-stopped=true", "--confirm=true")).counts, expected);
+  assert.deepEqual((await applyErase()).counts, expected);
   for (const [key, original] of Object.entries(fixture)) {
     const current = (await db.ref(key).get()).val();
-    assert.deepEqual(current, key.includes(visitor) ? null : key === "accessState/member" ? memberState : original);
+    assert.deepEqual(current, key.includes(visitor) ? null : (key === "accessState/member" || key === matchedStaff) ? memberState : original);
   }
-  assert.deepEqual((await call("--confirm=true", "--writers-stopped=true")).counts,
+  assert.deepEqual((await applyErase()).counts,
     { accessHistory: 0, adminAuditLog: 0, attendanceSessions: 0, accessState: 0 });
   const receipts = Object.values((await db.ref("adminAuditLog").get()).val())
     .filter(record => record.action === "visitor_data.delete");
@@ -224,12 +243,14 @@ test("eliminación individual de visita conserva a terceros y es repetible", asy
   assert.deepEqual(Object.keys(receipts[0]).sort(), ["action", "counts", "timestamp"]);
 
   // A recovery from an older snapshot must reapply the approved erasure before reopening.
-  await runScript("restore-rtdb.mjs", ["--file=" + previousBackup.outputPath, "--apply=true"]);
+  await applyRestore(previousBackup.outputPath);
   assert.deepEqual((await call()).counts, expected);
-  await call("--confirm=true", "--writers-stopped=true");
+  await applyErase();
   assert.deepEqual((await call()).counts, { accessHistory: 0, adminAuditLog: 0, attendanceSessions: 0, accessState: 0 });
+  const preservedState={accessDisabled:true,lastTimestamp:123};
   for (const [key, original] of Object.entries(fixture)) {
-    assert.deepEqual((await db.ref(key).get()).val(), key.includes(visitor) ? null : key === "accessState/member" ? memberState : original);
+    const withoutTemporary={...original}; delete withoutTemporary._usedQrNonces;
+    assert.deepEqual((await db.ref(key).get()).val(), key.includes(visitor) ? null : (key === "accessState/member" || key === matchedStaff) ? preservedState : withoutTemporary);
   }
   console.log("Recuperación previa al borrado: solicitud reaplicada, visita eliminada, tercera persona intacta.");
 });

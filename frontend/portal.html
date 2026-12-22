@@ -5,11 +5,11 @@
   <title>Control de Seguridad | Portal de acceso</title>
   <link rel="stylesheet" href="/css/portal.css">
   <script src="/js/html5-qrcode.min.js" defer></script>
-  <script src="/js/portal.js" defer></script>
+  <script type="module" src="/js/portal.js"></script>
 </head>
 <body>
   <section id="login" class="login-layout" hidden>
-    <div class="campus"><img src="https://images.unsplash.com/photo-1562774053-701939374585?auto=format&fit=crop&w=1800&q=85" alt="Edificio de un campus universitario"><div class="campus-title"><span>COMUNIDAD Y ACCESO</span><h1>Control de Seguridad</h1></div></div>
+    <div class="campus"><img src="/assets/campus-generico.jpg" alt="Edificio de un campus universitario" width="1800" height="1179" fetchpriority="high"><div class="campus-title"><span>COMUNIDAD Y ACCESO</span><h1>Control de Seguridad</h1></div></div>
     <main class="login-panel">
       <div class="brand"><span class="brand-mark" aria-hidden="true">CS</span><strong>Control de Seguridad</strong></div>
       <div class="login-content"><p class="eyebrow">PORTAL DE ACCESO</p><h2>Bienvenido</h2>
@@ -19,11 +19,39 @@
         <label class="check"><input id="show-password" type="checkbox"> Mostrar contraseña</label>
         <button class="primary" id="login-button" type="submit">Iniciar sesión</button>
         <button id="reset-password" type="button" aria-haspopup="dialog">Recuperar contraseña</button>
+        <div id="login-otp-box" hidden><label for="login-otp">Código del autenticador</label><input id="login-otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6"></div>
+        <button id="mfa-open" type="button" aria-haspopup="dialog" hidden>Configurar o recuperar segundo factor</button>
         <p id="login-error" role="alert"></p>
       </form></div>
       <footer>Proyecto académico · Control de acceso institucional</footer>
     </main>
   </section>
+
+  <dialog id="mfa-dialog" aria-labelledby="mfa-title">
+    <h2 id="mfa-title">Segundo factor administrativo</h2>
+    <p>Confirma tu contraseña. Para un alta usa la invitación privada; para un cambio usa el código actual o un código de recuperación.</p>
+    <form id="mfa-form">
+      <label for="mfa-email">Correo administrativo</label><input id="mfa-email" type="email" autocomplete="username" maxlength="254" required>
+      <label for="mfa-password">Contraseña actual</label><input id="mfa-password" type="password" autocomplete="current-password" maxlength="1024" required>
+      <div id="mfa-start-fields">
+        <label for="mfa-invite">Invitación de enrolamiento</label><input id="mfa-invite" type="password" autocomplete="off" maxlength="64">
+        <label for="mfa-existing">Código del autenticador actual</label><input id="mfa-existing" inputmode="numeric" maxlength="6" autocomplete="one-time-code">
+        <label for="mfa-recovery">Código de recuperación</label><input id="mfa-recovery" type="password" autocomplete="off" maxlength="32">
+      </div>
+      <div id="mfa-setup" hidden>
+        <img id="mfa-image" width="220" height="220" alt="QR de configuración del autenticador">
+        <p>Clave si no puedes escanear: <code id="mfa-secret"></code></p>
+        <label for="mfa-new">Código de la nueva configuración</label><input id="mfa-new" inputmode="numeric" maxlength="6" autocomplete="one-time-code">
+      </div>
+      <p id="mfa-status" role="status" aria-live="polite"></p>
+      <pre id="mfa-codes" hidden></pre>
+      <button id="mfa-submit" class="primary" type="submit">Empezar configuración</button>
+      <button id="mfa-disable" type="button">Desactivar y bloquear acceso administrativo</button>
+      <button id="mfa-cancel" type="button" hidden>Cancelar configuración</button>
+      <button id="mfa-close" type="button">Cerrar</button>
+    </form>
+  </dialog>
+
   <dialog id="reset-dialog" aria-labelledby="reset-title" aria-describedby="reset-help">
     <h2 id="reset-title">Recuperar contraseña</h2>
     <p id="reset-help">Ingresa el correo de tu cuenta para solicitar un enlace de recuperación.</p>
@@ -41,20 +69,24 @@
       <main id="content"><div class="page-heading"><div><p class="eyebrow" id="section-label">MI PORTAL</p><h1 id="title" tabindex="-1">Inicio</h1></div><button id="refresh" type="button" title="Actualizar datos" aria-label="Actualizar datos">↻</button></div>
         <p id="status" role="status" aria-live="polite"></p>
         <section id="home-view" hidden><div class="stats" id="stats"></div><section id="guard-shift-panel" class="shift-panel" hidden><div><p class="eyebrow">OPERACIÓN DEL GUARDIA</p><h2 id="shift-title">Turno</h2><p id="shift-status">Consultando estado…</p></div><div class="shift-actions"><button class="primary" id="start-shift" type="button">Iniciar turno</button><button id="end-shift" type="button" disabled>Finalizar turno</button></div></section><section id="guard-exception-panel" class="shift-panel" hidden><div><p class="eyebrow">CONTINUIDAD OPERACIONAL</p><h2>Registrar excepción</h2><p>Registra el ingreso de una visita o de una persona que no presenta credencial.</p></div><form id="exception-form"><label for="exception-name">Nombre completo</label><input id="exception-name" required minlength="2" maxlength="160" autocomplete="off"><label for="exception-rut">RUT</label><input id="exception-rut" required maxlength="12" placeholder="12.345.678-5" autocomplete="off"><label for="exception-reason">Motivo del ingreso</label><textarea id="exception-reason" required minlength="3" maxlength="500" rows="3"></textarea><button class="primary" type="submit" disabled>Registrar excepción</button><p id="exception-status" role="status" aria-live="polite"></p></form></section><h2>Accesos rápidos</h2><div id="shortcuts" class="shortcuts"></div></section>
-        <section id="scan-view" hidden><div class="scan-controls"><button class="primary" id="start-camera" type="button">Activar cámara</button><button id="stop-camera" type="button" disabled>Detener cámara</button></div><p class="scan-help">Presenta la credencial frente a la cámara.</p><div id="reader"></div><form id="scan-form"><label for="qr-value">Código QR del lector</label><div class="input-row"><input id="qr-value" required autocomplete="off" maxlength="4096"><button class="primary" id="validate-button" type="submit">Validar entrada</button></div></form><p id="scan-result" role="status" aria-live="polite"></p></section>
+        <section id="scan-view" hidden><div class="scan-controls"><button class="primary" id="start-camera" type="button">Activar cámara</button><button id="stop-camera" type="button" disabled>Detener cámara</button><div id="camera-picker" hidden><label for="camera-device">Cámara</label><select id="camera-device"><option value="">Selección automática</option></select></div></div><p class="scan-help">Centra el QR con el borde completo visible. Si no se lee, aumenta el brillo, quita los reflejos o acércalo un poco.</p><p id="scanner-status" role="status"></p><div id="reader"></div><form id="scan-form"><label for="qr-value">Código QR del lector</label><div class="input-row"><input id="qr-value" required autocomplete="off" maxlength="4096"><button class="primary" id="validate-button" type="submit">Validar entrada</button></div></form><p id="scan-result" role="status" aria-live="polite"></p><details id="scan-recent-details" hidden><summary>Resultados anteriores</summary><ol id="scan-recent"></ol></details><details class="scan-diagnostics"><summary>Mediciones de la cámara</summary><p id="camera-capabilities"></p><button id="mark-presentation" type="button" disabled>Marcar presentación</button><p id="scan-metrics">La medición no guarda códigos ni datos personales.</p></details></section>
         <section id="history-view" hidden><div class="filters"><div><label for="history-filter">Nombre, RUT o identificador</label><input id="history-filter" type="search"></div><div><label for="history-date">Fecha</label><input id="history-date" type="date"></div><div><label for="history-sede">Sede</label><input id="history-sede" type="search"></div><div><label for="history-role">Tipo de usuario</label><input id="history-role" type="search"></div><div><label for="history-result">Resultado</label><select id="history-result"><option value="all">Todos</option><option value="yes">Autorizados</option><option value="no">Rechazados</option></select></div>
           <div><label for="history-mode">Método de ingreso</label><select id="history-mode"><option value="all">Todos</option><option value="qr">Código QR</option><option value="manual">Excepción manual</option></select></div>
           <div><label for="history-registry">Padrón en la excepción</label><select id="history-registry"><option value="all">Todos los registros</option><option value="matched">En padrón</option><option value="unmatched">Sin coincidencia</option></select></div>
           <button type="button" id="history-reset">Limpiar filtros</button>
-        </div><div class="report-actions" id="report-actions" hidden><button type="button" id="download-csv">Descargar CSV</button><button type="button" id="download-pdf">Descargar PDF</button></div><p id="history-count"></p><div class="table-scroll"><table><thead><tr><th>Fecha y hora</th><th>Persona</th><th>Sede</th><th>Tipo</th><th>Movimiento</th><th>Resultado</th><th>Motivo</th><th>Validó</th></tr></thead><tbody id="history-rows"></tbody></table></div></section>
-        <section id="qr-view" hidden><div class="credential"><h2>Mi credencial</h2><p id="credential-name"></p><img id="my-qr" alt="Mi código QR de acceso" width="240" height="240" hidden><p id="qr-expiry" role="status"></p></div></section>
-        <section id="users-view" hidden><div class="user-form"><h2>Registrar usuario</h2><form id="user-form"><div class="filters"><div><label for="user-name">Nombre completo</label><input id="user-name" required maxlength="120"></div><div><label for="user-rut">RUT del padrón</label><input id="user-rut" required maxlength="12" placeholder="12.345.678-5" autocomplete="off"></div><div><label for="user-email">Correo</label><input id="user-email" type="email" placeholder="nombre@dominio.cl" required maxlength="254"></div><div><label for="user-password">Contraseña inicial</label><input id="user-password" type="password" minlength="12" maxlength="1024" autocomplete="new-password" required></div></div><div class="scan-controls"><div><label for="user-role">Perfil</label><select id="user-role"><option value="member">Estudiante con credencial QR</option><option value="teacher">Docente con credencial QR</option><option value="guard">Guardia</option><option value="admin">Administrador</option></select></div><button class="primary" type="submit">Crear usuario</button></div><p id="user-form-status" role="status"></p></form></div><h2>Usuarios registrados</h2>
+        </div><div class="report-actions" id="report-actions" hidden><button type="button" id="download-csv">Descargar CSV</button><button type="button" id="download-pdf">Descargar PDF</button><small>La exportación incluye solo la página consultada y respeta los filtros.</small></div><p id="history-count"></p><div class="table-scroll"><table><thead><tr><th>Fecha y hora</th><th>Persona</th><th>Sede</th><th>Tipo</th><th>Movimiento</th><th>Resultado</th><th>Motivo</th><th>Validó</th></tr></thead><tbody id="history-rows"></tbody></table></div></section>
+        <section id="qr-view" hidden><div class="credential"><h2>Mi credencial</h2><p id="credential-name"></p><img id="my-qr" alt="Mi código QR de acceso" width="240" height="240" hidden><div id="qr-countdown" class="qr-countdown" hidden>
+          <p id="qr-expiry">Vence en <strong id="qr-seconds">0 s</strong></p>
+          <progress id="qr-progress" max="100" value="0" aria-label="Vigencia restante del código QR"></progress>
+        </div><p id="qr-live" class="qr-live" role="status"></p>
+        <p class="qr-hint">Muestra el QR en vivo al guardia. Se renueva solo y es de un solo uso.</p></div></section>
+        <section id="users-view" hidden><div class="user-form"><h2>Registrar usuario</h2><form id="user-form"><div class="filters"><div><label for="user-name">Nombre completo</label><input id="user-name" required maxlength="120"></div><div><label for="user-rut">RUT del padrón</label><input id="user-rut" required maxlength="12" placeholder="12.345.678-5" autocomplete="off"></div><div><label for="user-email">Correo</label><input id="user-email" type="email" placeholder="nombre@dominio.cl" required maxlength="254"></div><div><label for="user-password">Contraseña inicial</label><input id="user-password" type="password" minlength="12" maxlength="1024" autocomplete="new-password" required></div></div><div class="scan-controls"><div><label for="user-role">Perfil</label><select id="user-role"><option value="member">Estudiante con credencial QR</option><option value="teacher">Docente con credencial QR</option><option value="guard">Guardia</option><option value="admin">Administrador</option></select></div><label class="check demo-check" for="user-demonstration"><input id="user-demonstration" type="checkbox"><span>Cuenta de demostración<small class="subvalue">Usa datos ficticios y un correo bajo tu control.</small></span></label><button class="primary" type="submit">Crear usuario</button></div><p id="user-form-status" role="status"></p></form></div><h2>Usuarios registrados</h2>
           <div class="filters user-search">
             <div><label for="user-filter">Buscar por nombre, correo, RUT o perfil</label><input id="user-filter" type="search" autocomplete="off"></div>
-            <div><label for="user-state">Estado</label><select id="user-state"><option value="all">Todos</option><option value="active">Activos</option><option value="inactive">Desactivados</option><option value="missing">Sin RUT registrado</option><option value="demo">Cuentas de demostración</option><option value="unlinked">Sin cuenta de acceso</option><option value="mailbox">Sin buzón de recuperación</option></select></div>
+            <div><label for="user-state">Estado</label><select id="user-state"><option value="active" selected>Activos</option><option value="all">Todos</option><option value="inactive">Desactivados</option><option value="incomplete">Datos incompletos o inconsistentes</option><option value="missing">RUT faltante o inválido</option><option value="email">Correo faltante o no vinculado</option><option value="demo">Cuentas de demostración</option><option value="unlinked">Sin cuenta de acceso</option><option value="mailbox">Sin buzón de recuperación</option></select></div>
             <p id="user-count" role="status"></p>
           </div><div class="table-scroll"><table><thead><tr><th>Nombre y RUT</th><th>Correo de acceso</th><th>Perfil</th><th>Estado</th><th>Acción</th></tr></thead><tbody id="user-rows"></tbody></table></div></section>
-        <section id="guards-view" hidden><div class="section-intro"><p>Historial de turnos y rendimiento operativo de los guardias.</p></div><div class="table-scroll"><table><thead><tr><th>Guardia</th><th>Correo</th><th>Turno</th><th>Inicio del turno</th><th>Fin del turno</th><th>Aprobados</th><th>Rechazados</th><th>Total accesos</th></tr></thead><tbody id="guard-rows"></tbody></table></div></section>
+        <section id="guards-view" hidden><div class="section-intro"><p>Historial de turnos y rendimiento operativo de los guardias.</p></div><div id="guard-report-groups"><section id="guard-active-group" aria-labelledby="guard-active-title" hidden><h2 id="guard-active-title">En turno</h2><p id="guard-active-note" role="status"></p><div class="table-scroll"><table><thead><tr><th>Guardia</th><th>Correo</th><th>Turno</th><th>Inicio del turno</th><th>Fin del turno</th><th>Aprobados</th><th>Rechazados</th><th>Total accesos</th></tr></thead><tbody id="guard-active-rows"></tbody></table></div></section><section id="guard-finished-group" aria-labelledby="guard-finished-title" hidden><h2 id="guard-finished-title">Finalizados</h2><div class="table-scroll"><table><thead><tr><th>Guardia</th><th>Correo</th><th>Turno</th><th>Inicio del turno</th><th>Fin del turno</th><th>Aprobados</th><th>Rechazados</th><th>Total accesos</th></tr></thead><tbody id="guard-rows"></tbody></table></div></section><section id="guard-idle-group" aria-labelledby="guard-idle-title" hidden><h2 id="guard-idle-title">Sin turno</h2><div class="table-scroll"><table><thead><tr><th>Guardia</th><th>Correo</th><th>Turno</th><th>Inicio del turno</th><th>Fin del turno</th><th>Aprobados</th><th>Rechazados</th><th>Total accesos</th></tr></thead><tbody id="guard-idle-rows"></tbody></table></div></section></div></section>
       </main>
     </div>
   </div>

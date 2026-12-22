@@ -1,0 +1,9 @@
+# OBJ-05: Autovalidación de guardias
+
+- La excepción usa UID e identificador operativo de la sesión autenticada, y el identificador del turno obtenido por el backend. No toma esas identidades del cuerpo de la solicitud.
+- Bajo el bloqueo operativo del guardia se verifica que la ficha siga activa, que el turno pertenezca al guardia y no haya terminado, y que el RUT de la ficha pueda normalizarse. Se compara el RUT normalizado con el de la excepción o, para el camino heredado, el ID y los campos disponibles de la ficha a registrar.
+- Un autoingreso produce HTTP 403 con SELF_VALIDATION y el texto «Otro guardia en turno debe autorizar tu ingreso.». Ese rechazo ocurre antes de modificar presencia, asistencia o los códigos de un solo uso. También se aplica cuando se escanea el propio QR dinámico.
+- Si falta el RUT verificable o el vínculo de identidad, GUARD_IDENTITY_REVIEW impide la excepción. El guardia debe pedir a otro guardia habilitado y en turno que gestione el ingreso y contactar a supervisión. La administración contrasta el padrón y corrige la ficha desde una fuente autorizada. No existe un bypass ni una aprobación automática de supervisión.
+- La auditoría administrativa registra guardia, turno, método y código de rechazo, sin añadir RUT, QR ni el texto ingresado. Un rechazo no crea un ingreso. La modificación de identidad de un guardia comparte el mismo bloqueo que la validación, incluso en la importación privada.
+- Pruebas en Firebase Emulator: RUT propio en distintos formatos, identificadores antiguos, datos de actor ajenos en el cuerpo, QR propio, guardia fuera de turno y supervisión. Se comprueba que otro guardia puede autorizar el acceso, que una visita legítima es aceptada y que no se cambia la presencia tras un rechazo.
+- No cambia la vigencia del QR, no ajusta la deduplicación general (OBJ-06), y no requiere modificar datos de Firebase principal ni publicar en Render.

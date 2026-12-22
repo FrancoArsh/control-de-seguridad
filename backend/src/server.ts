@@ -1,3 +1,6 @@
+import { installMonitoring } from './monitoring';
+import { createQrSessionService, type QrBinding } from './qr-session';
+import { auditRecord, securityEvent } from './security-audit';
 // backend/src/server.ts
 import express, { Request, Response, NextFunction } from "express";
 import { initializeApp, cert } from 'firebase-admin/app';
@@ -12,12 +15,14 @@ import crypto from "crypto";
 import jwt, { SignOptions, Secret } from "jsonwebtoken";
 import bcrypt from "bcrypt";
 import { installPortal } from './portal';
+import { resolvePortalIdentity } from './portal-roles';
 import { validateStaging, validateServerIsolation } from './environment';
 import { registryStatus, readHistoryPage, HistoryInputError } from './history';
 import { eventsForShift } from './guard-report';
 import { startShift, endShift, activeShiftForGuard } from './shifts';
-import { GuardOperationBusy } from './guard-operation';
-import { ACCESS_COOLDOWN_MS, commitDynamicAccess, AccessPublicationPending, recoverPendingAccess, validDatabaseKey, lastEntryAt } from './access-transaction';
+import { SELF_VALIDATION_MESSAGE } from './access-transaction';
+import { beginOperationDrain, waitForOperationDrain, GuardOperationBusy, withDirectoryOperation } from './guard-operation';
+import { ACCESS_COOLDOWN_MS, commitDynamicAccess, AccessAuditBlocked, AccessPublicationPending, recoverPendingAccess, validDatabaseKey, lastEntryAt, credentialStatePath, type StaffCredentialRole } from './access-transaction';
 
 dotenv.config({ path: process.env.ENV_FILE || ".env" });
 
@@ -114,7 +119,7 @@ app.use((_req, res, next) => {
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("Permissions-Policy", "camera=(self), geolocation=(), microphone=()");
-  res.setHeader("Content-Security-Policy", "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; img-src 'self' data: https://images.unsplash.com; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:");
+  res.setHeader("Content-Security-Policy", "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; img-src 'self' data:; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:");
   if (IS_PRODUCTION || NODE_ENV === "staging") res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   next();
 });
@@ -175,7 +180,7 @@ async function guardEnabled(id: string) {
 
 async function requireFirebaseAdmin(req: Request, res: Response, next: NextFunction) {
   if ((req as any).portal) return (req as any).portal.role === 'admin' ? next() : res.status(403).json({ ok: false, error: 'Sin permisos' });
-  if (NODE_ENV !== 'test') return res.status(401).json({ ok: false, error: 'Inicia sesion en el portal.' });
+  if (NODE_ENV !== 'test' || (process.env.ADMIN_MFA_MODE || 'off') !== 'off') return res.status(401).json({ ok: false, error: 'Inicia sesion en el portal.' });
   try {
     const authHeader = (req.headers['authorization'] || '') as string;
     const m = authHeader.match(/^Bearer\s+(.+)$/i);
@@ -183,17 +188,11 @@ async function requireFirebaseAdmin(req: Request, res: Response, next: NextFunct
     const idToken = m[1];
     // verifica token con Firebase Admin SDK
     const decoded = await getAuth().verifyIdToken(idToken, true);
-    const uid = decoded.uid;
-    // verifica que el uid sea admin en la RTDB
-    const mapping = (await db.ref(`portalProfiles/${uid}`).get()).val();
-    if (mapping && (mapping.active === false || mapping.role !== 'admin')) return res.status(403).json({ ok: false, error: 'not admin' });
-    const snap = await db.ref(`admins/${mapping?.id || uid}`).get();
-    if (!snap.exists()) return res.status(403).json({ ok:false, error: 'not admin' });
-    const profile = snap.val();
-    if (profile.role !== 'admin' || profile.active === false) return res.status(403).json({ ok:false, error:'not admin role' });
-
-    // adjunta info útil
-    (req as any).admin = { uid, name: profile.name || null, email: profile.email || null };
+    const profile = await resolvePortalIdentity(db, decoded.uid);
+    if (profile?.role !== 'admin') return res.status(403).json({ ok: false, error: 'not admin' });
+    const factor=(await db.ref('adminMfa/'+profile.uid).get()).val();
+    if(factor?.required || factor?.secret)return res.status(403).json({ok:false,error:'Se requiere el portal con segundo factor.'});
+    (req as any).admin = { uid: profile.uid, name: profile.name };
     return next();
   } catch (err: any) {
     console.error('requireFirebaseAdmin error:', err);
@@ -288,10 +287,7 @@ if (IS_PRODUCTION && QR_SECRET === JWT_SECRET) {
   console.error("[SECURITY] QR_SECRET debe ser independiente de JWT_SECRET en producción.");
   process.exit(1);
 }
-const configuredQrTtl = Number(process.env.QR_TTL_MS || 60 * 1000);
-const QR_TTL_MS = Number.isFinite(configuredQrTtl) && configuredQrTtl >= 10_000 && configuredQrTtl <= 5 * 60 * 1000
-  ? configuredQrTtl
-  : 60 * 1000;
+const QR_TTL_MS = 60_000;
 
 type AccessType = "entry";
 
@@ -299,23 +295,37 @@ type DynamicQrPayload = {
   v: 2;
   purpose: "access";
   sub: string;
+  subjectRole?: StaffCredentialRole;
   iat: number;
   exp: number;
   nonce: string;
+  kid?: string;
+  binding?: QrBinding;
 };
 
+const qrKeyId = process.env.QR_KEY_ID || "primary";
+const qrKeyLoadAt=Date.now();
+if(!/^[a-zA-Z0-9_-]{1,32}$/.test(qrKeyId))throw Error("Identificador QR inválido");
+function verificationKey(kid: unknown){
+  if(kid===qrKeyId||kid===undefined&&NODE_ENV==="test")return QR_SECRET;
+  const previousId=process.env.QR_PREVIOUS_KEY_ID;
+  const until=Number(process.env.QR_PREVIOUS_UNTIL_MS);
+  return typeof kid==="string"&&previousId&&kid===previousId&&Number.isFinite(until)&&until<=qrKeyLoadAt+120_000&&Date.now()<until?process.env.QR_PREVIOUS_SECRET:undefined;
+}
 function signQrPayload(payload: DynamicQrPayload) {
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   const signature = crypto.createHmac("sha256", QR_SECRET).update(encoded).digest("base64url");
   return `${encoded}.${signature}`;
 }
 
-function createDynamicQrToken(id: string) {
+function createDynamicQrToken(id: string, subjectRole: StaffCredentialRole | undefined, binding: QrBinding) {
   const now = Date.now();
   const payload: DynamicQrPayload = {
     v: 2,
     purpose: "access",
+    kid: qrKeyId, binding,
     sub: id,
+    ...(subjectRole ? { subjectRole } : {}),
     iat: now,
     exp: now + QR_TTL_MS,
     nonce: crypto.randomBytes(16).toString("hex")
@@ -328,13 +338,11 @@ function verifyDynamicQrToken(token: string): { ok: true; payload: DynamicQrPayl
   if (parts.length !== 2) return { ok: false, reason: "invalid qr format" };
 
   const [encoded, signature] = parts;
-  const expectedSignature = crypto.createHmac("sha256", QR_SECRET).update(encoded).digest("base64url");
-  if (!safeCompareString(signature, expectedSignature)) {
-    return { ok: false, reason: "invalid qr signature" };
-  }
-
   try {
-    const payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as DynamicQrPayload;
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as DynamicQrPayload;
+    const key=verificationKey(payload.kid);
+    if(!key||!safeCompareString(signature,crypto.createHmac('sha256',key).update(encoded).digest('base64url')))return {ok:false,reason:'invalid qr signature'};
+    if(payload.binding?(!/^[a-f0-9]{48}$/.test(payload.binding.grant)||!['personal','replacement'].includes(payload.binding.kind)):NODE_ENV!=='test')return {ok:false,reason:'QR_REVOKED'};
     const issuedAt = Number(payload.iat);
     const expiresAt = Number(payload.exp);
     if (
@@ -343,6 +351,7 @@ function verifyDynamicQrToken(token: string): { ok: true; payload: DynamicQrPayl
       typeof payload.sub !== "string" ||
       !validDatabaseKey(payload.sub) ||
       payload.sub.length > 160 ||
+      (payload.subjectRole !== undefined && payload.subjectRole !== 'guard' && payload.subjectRole !== 'admin') ||
       typeof payload.nonce !== "string" ||
       !/^[a-f0-9]{32}$/.test(payload.nonce) ||
       !Number.isFinite(issuedAt) ||
@@ -429,10 +438,9 @@ async function commitAccessTransition(userId: string, sessionId: string): Promis
   previousInside: boolean;
   newInside: boolean;
 } | { ok: false; reason: string }> {
-  const stateRef = db.ref(`accessState/${userId}`);
+  const stateRef = db.ref(credentialStatePath(userId));
   let rejectedReason: string | null = null;
   let acceptedTransition: { accessType: AccessType; previousInside: boolean; newInside: boolean } | null = null;
-  const now = Date.now();
 
   // Keep the server value cached while the transaction can retry.
   const keepState = () => {};
@@ -440,6 +448,9 @@ async function commitAccessTransition(userId: string, sessionId: string): Promis
   const result = await stateRef.get().then(() => stateRef.transaction((current: any) => {
     const state = current && typeof current === "object" ? current : {};
     const previousInside = state.inside === true;
+    const now = Date.now();
+    if (state._pendingAccess) { rejectedReason = 'access pending'; return; }
+    if (state.accessDisabled === true) { rejectedReason = 'user disabled'; return; }
 
     if (now - lastEntryAt(state) < ACCESS_COOLDOWN_MS) {
       rejectedReason = "cooldown active";
@@ -481,6 +492,7 @@ async function commitAccessTransition(userId: string, sessionId: string): Promis
 async function logAccess(params: {
   id?: string;
   studentUid?: string;
+  subjectRole?: StaffCredentialRole;
   name?: string;
   token?: string;
   authorized: boolean;
@@ -499,7 +511,7 @@ async function logAccess(params: {
     const now = Date.now();
     const entry = {
       id: params.id || params.studentUid || null,
-      studentUid: params.studentUid || params.id || null,
+      ...(params.subjectRole ? {subjectRole:params.subjectRole} : params.studentUid ? {studentUid:params.studentUid} : {}),
       name: params.name || null,
       tokenFingerprint: params.token ? crypto.createHash('sha256').update(params.token).digest('hex') : null,
       authorized: !!params.authorized,
@@ -522,7 +534,7 @@ async function logAccess(params: {
       timestamp: now
     };
     const pushRef = db.ref(`accessHistory`).push();
-    await pushRef.set(entry);
+    await pushRef.set(auditRecord(pushRef.key!,{...entry,outcome:params.authorized?'authorized':'denied',publication:'published',accessPoint:process.env.ACCESS_POINT_LABEL||null}));
     return entry;
   } catch (err) {
     console.error("logAccess error:", err);
@@ -538,7 +550,8 @@ async function logAdminAction(req: Request, params: {
 }) {
   try {
     const now = Date.now();
-    await db.ref("adminAuditLog").push({
+    const event=db.ref('adminAuditLog').push();
+    await event.set(auditRecord(event.key!,{
       actorId: adminActor(req),
       actorEmail: (req as any).admin?.email || null,
       action: params.action,
@@ -548,7 +561,7 @@ async function logAdminAction(req: Request, params: {
       timestamp: now,
       ip: req.ip || null,
       userAgent: req.headers["user-agent"] || null
-    });
+    }));
   } catch (err) {
     console.error("logAdminAction error:", err);
   }
@@ -569,14 +582,7 @@ async function logSecurityEvent(params: {
   ip?: string | null;
 }) {
   try {
-    await db.ref("securityEvents").push({
-      type: params.type,
-      subjectId: params.subjectId || null,
-      outcome: params.outcome,
-      reason: params.reason || null,
-      ip: params.ip || null,
-      timestamp: Date.now()
-    });
+    await securityEvent(db,params.type,params.outcome,{reason:params.reason||null});
   } catch (err) {
     console.error("logSecurityEvent error:", err);
   }
@@ -613,15 +619,18 @@ function clearGuardLoginFailures(req: Request, guardId: string) {
    Endpoints: Validate / Verify / History / User
    -------------------- */
 
-installPortal(app, db, async id => {
-  const dynamic = createDynamicQrToken(id);
+installMonitoring(app,db,getAuth(),{isConfigured:()=>Boolean(process.env.JWT_SECRET&&process.env.QR_SECRET&&(usingFirebaseEmulators||process.env.FIREBASE_WEB_API_KEY)),token:process.env.MONITORING_TOKEN});
+const qrSession=createQrSessionService(db);
+const stopPortal=installPortal(app, db, async (id, role, binding) => {
+  const dynamic = createDynamicQrToken(id, role, binding);
   return { token: dynamic.token, qrDataUrl: await genDynamicQrDataUrl(dynamic.token), expiresAt: dynamic.payload.exp, serverTime: Date.now() };
-}, async (id, token) => {
+}, async (id, token, role) => {
   const checked = verifyDynamicQrToken(token);
   if (!checked.ok) return { renew: true };
-  if (checked.payload.sub !== id) throw new Error('QR owner mismatch');
+  if (checked.payload.sub !== id || checked.payload.subjectRole !== role) throw new Error('QR owner mismatch');
+  if(checked.payload.binding&&!await qrSession.check(id,role,checked.payload.binding))return {renew:true};
   const [local, legacy] = await Promise.all([
-    db.ref(`accessState/${id}/_usedQrNonces/${checked.payload.nonce}`).get(),
+    db.ref(`${credentialStatePath(id, role)}/_usedQrNonces/${checked.payload.nonce}`).get(),
     db.ref(`dynamicQrNonces/${checked.payload.nonce}`).get()
   ]);
   const used = local.exists() || legacy.exists();
@@ -821,8 +830,12 @@ app.post("/validate", async (req, res, next) => {
     // Successful dynamic access commits its nonce, presence and evidence together.
     if (dynamicPayload) {
       const actor = (req as any).portal || (req as any).guard || (req as any).admin;
+      if(dynamicPayload.binding&&!await qrSession.check(foundKey,dynamicPayload.subjectRole,dynamicPayload.binding)){
+        await logAccess({id:foundKey,subjectRole:dynamicPayload.subjectRole,authorized:false,reason:'QR_REVOKED',sessionId,validationMode,qrVersion,request:req});
+        return res.status(403).json({ok:false,reason:'QR_REVOKED',error:'Credencial revocada o sesión no vigente.'});
+      }
       const result = await commitDynamicAccess(db, {
-        userId: foundKey, type: requestedType as 'entry' | 'auto', sessionId,
+        userId: foundKey, subjectRole: dynamicPayload.subjectRole, qrBinding: dynamicPayload.binding, type: requestedType as 'entry' | 'auto', sessionId,
         eventId: db.ref('accessHistory').push().key!, cooldownMs: ACCESS_COOLDOWN_MS,
         nonce: dynamicPayload.nonce, issuedAt: dynamicPayload.iat, expiresAt: dynamicPayload.exp,
         audit: {
@@ -834,12 +847,15 @@ app.post("/validate", async (req, res, next) => {
         }
       });
       if (!result.ok) {
-        await logAccess({ id: foundKey, name: studentName, token: rawToken, authorized: false, reason: result.reason,
+        if (result.reason === 'access pending') throw new AccessAuditBlocked();
+        await logAccess({ id: foundKey, subjectRole:dynamicPayload.subjectRole, name: studentName, token: rawToken, authorized: false, reason: result.reason,
           sessionId, validationMode, qrVersion, request: req, sede: studentSede, tipoUsuario: studentTipo });
-        const status = ['cooldown active', 'user disabled', 'guard disabled', 'GUARD_NOT_ON_SHIFT'].includes(result.reason) ? 403 : result.reason === 'qr expired' ? 400 : 409;
-        return res.status(status).json({ ok: false, error: result.reason, reason: result.reason === 'cooldown active' ? 'COOLDOWN_ACTIVE' : result.reason });
+        const status = ['cooldown active', 'user disabled', 'guard disabled', 'GUARD_NOT_ON_SHIFT', 'SELF_VALIDATION','QR_REVOKED'].includes(result.reason) ? 403 : result.reason === 'qr expired' ? 400 : 409;
+        return res.status(status).json({ ok: false, error: result.reason === 'SELF_VALIDATION' ? SELF_VALIDATION_MESSAGE : result.reason, reason: result.reason === 'cooldown active' ? 'COOLDOWN_ACTIVE' : result.reason });
       }
-      return res.json({ ok: true, studentUid: foundKey, name: result.name, accessType: result.accessType,
+      return res.json({ ok: true,
+        ...(dynamicPayload.subjectRole ? { userId: foundKey, subjectRole: dynamicPayload.subjectRole } : { studentUid: foundKey }),
+        name: result.name, accessType: result.accessType,
         inside: result.newInside, validationMode, qrVersion,
         message: result.accessType === 'entry' ? 'Entrada registrada' : 'Salida registrada' });
     }
@@ -882,6 +898,7 @@ app.post("/validate", async (req, res, next) => {
 
     const transition = await commitAccessTransition(foundKey, sessionId);
     if (!transition.ok) {
+      if (transition.reason === 'access pending') throw new AccessAuditBlocked();
       await logAccess({
         id: foundKey,
         studentUid: foundKey,
@@ -894,6 +911,7 @@ app.post("/validate", async (req, res, next) => {
         validationMode,
         qrVersion
       });
+      if (transition.reason === 'user disabled') return res.status(403).json({ok:false,reason:'user disabled',error:'Credencial desactivada.'});
       if (transition.reason === "cooldown active") {
         return res.status(403).json({ ok: false, error: "Acceso denegado por cooldown operativo.", reason: "COOLDOWN_ACTIVE" });
       }
@@ -946,6 +964,8 @@ app.post("/validate", async (req, res, next) => {
     });
 
   } catch (err) {
+    if (err instanceof AccessAuditBlocked) return res.status(503).json({ ok: false, reason: 'ACCESS_AUDIT_BLOCKED',
+      error: 'No se registró un nuevo ingreso. Hay un movimiento anterior pendiente de auditoría.' });
     if (err instanceof AccessPublicationPending) {
       console.error('Access audit publication pending:', err.eventId);
       return res.status(503).json({ ok: false, reason: 'ACCESS_PUBLICATION_PENDING', eventId: err.eventId,
@@ -1058,20 +1078,7 @@ app.get("/user/:id", requireFirebaseAdmin, async (req, res) => {
     const student = (await db.ref(`students/${id}`).get()).val();
     if (!student) return res.status(404).json({ ok: false, error: 'Persona no encontrada.' });
     if (student.active === false) return res.status(403).json({ ok: false, error: 'Credencial desactivada.' });
-    const { name = null, role = null } = student;
-    const dynamic = createDynamicQrToken(id);
-    const qrDataUrl = await genDynamicQrDataUrl(dynamic.token);
-
-    return res.json({
-      ok: true,
-      id,
-      name,
-      role,
-      token: dynamic.token,
-      qrDataUrl,
-      qrVersion: dynamic.payload.v,
-      expiresAt: dynamic.payload.exp
-    });
+    return res.status(410).json({ok:false,error:'Emite el reemplazo desde Usuarios indicando el motivo.'});
   } catch (err) {
     console.error("GET /user/:id error:", err);
     return res.status(500).json({ ok: false, error: "server error" });
@@ -1479,6 +1486,7 @@ app.put('/api/admins/:id', requireFirebaseAdmin, async (req, res) => {
     return res.status(400).json({ ok: false, error: 'Solo se admite editar el nombre.' });
   }
   try {
+    return await withDirectoryOperation(db, async () => {
     const ref = db.ref(`admins/${adminId}`);
     const watcher = () => {};
     ref.on('value', watcher, () => {});
@@ -1490,6 +1498,7 @@ app.put('/api/admins/:id', requireFirebaseAdmin, async (req, res) => {
     await logAdminAction(req, { action: 'admin_profile.update', entityType: 'admin',
       entityId: adminId, metadata: { fields: ['name'] } });
     return res.json({ ok: true, message: 'Administrador actualizado.' });
+    });
   } catch {
     return res.status(503).json({ ok: false, error: 'No se pudo actualizar el administrador.' });
   }
@@ -1560,3 +1569,19 @@ const httpServer = app.listen({ port: PORT, host }, () => {
 httpServer.requestTimeout = 15_000;
 httpServer.headersTimeout = 20_000;
 httpServer.keepAliveTimeout = 5_000;
+
+let stopping=false;
+async function stopServer(){
+ if(stopping)return;
+ stopping=true;
+ beginOperationDrain();
+ stopPortal();clearInterval(qrNonceCleanupTimer);clearInterval(accessRecoveryTimer);
+ const closed=new Promise<boolean>(resolve=>httpServer.close(err=>resolve(!err)));
+ httpServer.closeIdleConnections?.();
+ const deadline=new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),12000).unref());
+ const clean=await Promise.race([Promise.all([closed,waitForOperationDrain(10000)]).then(x=>x.every(Boolean)),deadline]);
+ if(!clean)console.error('Server drain deadline reached; outstanding locks require reconciliation.');
+ process.exit(clean?0:1);
+}
+process.once('SIGINT',()=>void stopServer());
+process.once('SIGTERM',()=>void stopServer());

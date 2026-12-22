@@ -58,9 +58,18 @@ export async function readHistoryPage(db: Database, user: Viewer, query: Record<
   let cursor = filters.cursor, scanned = 0, exhausted = false;
   const data: any[] = [];
   const profiles = new Map<string, any>();
+  // Known subjects need one direct lookup. Older records with an ambiguous key
+  // must not inherit another role's name or campus.
+  function profileLink(row: any) {
+    const id = String(row.studentUid || row.id || '');
+    if (row.subjectRole === 'guard') return 'guards/' + id;
+    if (row.subjectRole === 'admin') return 'admins/' + id;
+    if (row.studentUid) return 'students/' + id;
+    return 'legacy/' + id;
+  }
   function inScope(row: any) {
     if (!row || typeof row !== 'object' || (include && !include(row))) return false;
-    if (user.role === 'member' && String(row.studentUid || row.id || '') !== user.id) return false;
+    if (user.role === 'member' && (['admin', 'guard'].includes(row.subjectRole) || String(row.studentUid || row.id || '') !== user.id)) return false;
     if (user.role === 'guard' && (row.guardId ? row.guardId !== user.id : row.validatedById !== user.uid)) return false;
     if (filters.outcome !== 'all' && (row.authorized === true) !== (filters.outcome === 'yes')) return false;
     if (filters.mode === 'manual' && row.validationMode !== 'manual') return false;
@@ -78,31 +87,38 @@ export async function readHistoryPage(db: Database, user: Viewer, query: Record<
     const available = batch.filter(item => item.key !== cursor?.key);
     const entries = available.slice(0, 100);
     if (!entries.length) { exhausted = true; break; }
-    // Legacy events lack profile fields. Resolve distinct people in small parallel
-    // batches instead of serializing hundreds of network round trips per page.
-    const missing = [...new Set(entries.filter(({ row }) => inScope(row))
-      // Preserve original names and types when known. A modern record with
-      // a missing campus does not warrant three additional lookups.
-      .filter(({ row }) => !row.rut && (!row.name || !row.tipoUsuario || (!row.sede && !row.validationMode)))
-      .map(({ row }) => String(row.studentUid || row.id || '')))]
-      .filter(id => id && !/[.#$\[\]/\u0000-\u001f\u007f]/.test(id) && !profiles.has(id));
+    const scoped = new Set(entries.filter(({ row }) => inScope(row)).map(({key}) => key));
+    // Resolve only distinct, in-scope records whose historical display fields
+    // are genuinely missing. This cache lives for one request, never for Auth.
+    const missing = [...new Set(entries.filter(({ key, row }) => scoped.has(key) && !row.rut &&
+      (!(row.name || row.studentName) || !(row.tipoUsuario || row.role) || (!(row.sede || row.campus) && !row.validationMode))
+    ).map(({row}) => profileLink(row)))].filter(path => {
+      const id = path.slice(path.indexOf('/')+1);
+      return id && !/[.#$\[\]/\u0000-\u001f\u007f]/.test(id) && !profiles.has(path);
+    });
     for (let offset = 0; offset < missing.length; offset += 8) {
-      await Promise.all(missing.slice(offset, offset + 8).map(async id => {
-        const values = await Promise.all(['students', 'guards', 'admins'].map(collection => db.ref(`${collection}/${id}`).get()));
-        profiles.set(id, values.reverse().find(value => value.exists())?.val() || {});
+      await Promise.all(missing.slice(offset, offset + 8).map(async path => {
+        if (!path.startsWith('legacy/')) {
+          profiles.set(path, (await db.ref(path).get()).val() || {});
+          return;
+        }
+        const id = path.slice(7);
+        const values = (await Promise.all(['students', 'guards', 'admins'].map(collection => db.ref(collection+'/'+id).get())))
+          .filter(value => value.exists());
+        profiles.set(path, values.length === 1 ? values[0].val() : {});
       }));
     }
     for (const { key, row } of entries) {
       cursor = { timestamp: row.timestamp, key };
       scanned++;
       const id = String(row.studentUid || row.id || '');
-      if (!inScope(row)) continue;
-      const person: any = profiles.get(id) || {};
+      if (!scoped.has(key)) continue;
+      const person: any = profiles.get(profileLink(row)) || {};
       const item = {
         key, id, registryStatus: registryStatus(row),
         method: row.validationMode === 'manual' ? 'Excepción manual'
           : row.validationMode === 'dynamic' ? 'QR dinámico' : row.validationMode === 'static' ? 'QR estático' : 'Sin registrar',
-        rut: String(row.rut || ''), validationMode: row.validationMode || null, name: String(row.name || row.studentName || person.name || id || 'Sin identificar'),
+        rut: user.role === 'admin' ? String(row.rut || '') : '', validationMode: row.validationMode || null, name: String(row.name || row.studentName || person.name || id || 'Sin identificar'),
         timestamp: Number(row.timestamp), accessType: row.accessType || null,
         authorized: row.authorized === true, reason: String(row.reason || (row.authorized === true ? 'ok' : 'Sin motivo registrado')),
         sede: String(row.sede || row.campus || person.sede || person.campus || 'Sin sede'),

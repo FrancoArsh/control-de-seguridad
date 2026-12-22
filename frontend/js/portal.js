@@ -1,7 +1,10 @@
+import { profileLabel, displayRut, movementLabel, scanRejectionMessage } from './portal-format.mjs';
+import { installAuthUi } from './portal-auth.mjs';
 /* Portal navigation is driven by the server-authorized profile. */
 const $ = id => document.getElementById(id);
 let user, scanner, scanning = false, busy = false, viewVersion = 0, qrTimer;
-let cameraStarting = false, cameraGeneration = 0, scanPauseUntil = 0;
+let sessionTimer, sessionCheck;
+let cameraStarting = false, cameraStopping = false, cameraGeneration = 0, cameraQueue, presentationMarkedAt = null;
 let history = [], guards = [];
 let filteredHistory = [];
 let guardCursors = [''], guardPage = 0, guardNext = null, guardTo = 0, guardRequest = 0;
@@ -23,7 +26,7 @@ $('admin-qr-dialog').addEventListener('close', clearAdminQr);
 $('history-count').setAttribute('aria-live', 'polite');
 $('history-count').insertAdjacentHTML('afterend', '<nav class="history-pagination" aria-label="Páginas del historial"><button id="history-prev" type="button" title="Página anterior" aria-label="Página anterior" disabled>←</button><button id="history-next" type="button" title="Página siguiente" aria-label="Página siguiente" disabled>→</button></nav>');
 $('guards-view').querySelector('.section-intro').insertAdjacentHTML('afterend', '<div id="guard-stats" class="stats"></div>');
-$('guards-view').querySelector('.table-scroll').insertAdjacentHTML('beforebegin', '<p id="guard-count" role="status"></p><nav class="history-pagination" aria-label="Páginas de turnos"><button id="guard-prev" type="button" aria-label="Página anterior" title="Página anterior" disabled>←</button><button id="guard-next" type="button" aria-label="Página siguiente" title="Página siguiente" disabled>→</button></nav>');
+$('guards-view').querySelector('#guard-report-groups').insertAdjacentHTML('beforebegin', '<p id="guard-count" role="status"></p><nav class="history-pagination" aria-label="Páginas de turnos"><button id="guard-prev" type="button" aria-label="Página anterior" title="Página anterior" disabled>←</button><button id="guard-next" type="button" aria-label="Página siguiente" title="Página siguiente" disabled>→</button></nav>');
 $('guard-prev').onclick = () => loadGuardReport(false, guardPage - 1);
 $('guard-next').onclick = () => { if (guardNext) { guardCursors[guardPage + 1] = guardNext; loadGuardReport(false, guardPage + 1); } };
 $('download-pdf').textContent = 'PDF de esta página';
@@ -44,7 +47,7 @@ document.querySelectorAll('.table-scroll').forEach(element => {
 });
 const links = { inicio: ['Inicio', '⌂'], scan: ['Escanear QR', '▣'], history: ['Historial', '≡'], qr: ['Mi código QR', '▦'], users: ['Usuarios', '♙'], guards: ['Guardias', '♜'] };
 const views = { inicio: 'home', scan: 'scan', history: 'history', qr: 'qr', users: 'users', guards: 'guards' };
-const allowed = () => user?.role === 'member' ? ['qr'] : user?.role === 'guard' ? ['inicio', 'scan', 'history'] : ['inicio', 'history', 'users', 'guards'];
+const allowed = () => user?.role === 'member' ? ['qr'] : user?.role === 'guard' ? ['inicio', 'scan', 'history', 'qr'] : ['inicio', 'history', 'users', 'guards', 'qr'];
 const date = value => value ? new Date(value).toLocaleString('es-CL') : 'Sin registros';
 const escape = value => String(value ?? '').replace(/[&<>"']/g, v => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[v]);
 sessionStorage.removeItem('control_portal_session'); // Remove credentials saved by earlier portal versions.
@@ -56,19 +59,21 @@ function portalHeaders() {
   return { 'X-Portal-Request': '1', 'X-Portal-Tab': portalTab };
 }
 
-async function api(path, body, method) {
+async function api(path, body, method, signal) {
   const requestUser = user;
   const verb = method || (body === undefined ? 'GET' : 'POST');
   const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 20000);
   let response, data;
   try {
-    response = await fetch(path, { method: verb, credentials: 'same-origin', headers: { ...portalHeaders(), 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store', signal: controller.signal });
+    response = await fetch(path, { method: verb, credentials: 'same-origin', headers: { ...portalHeaders(), 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store', signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal });
     data = await response.json();
   } catch {
     throw new Error(verb === 'GET' ? 'No se pudo consultar el servidor. Revisa la conexión y vuelve a intentar.' : 'Sin confirmación del servidor. Consulta el estado antes de repetir la operación.');
   } finally { clearTimeout(timeout); }
   if (!response.ok) {
-    if (response.status === 401 && path !== '/portal/login' && requestUser === user) await showLogin();
+    if (!signal?.aborted && response.status === 401 && path !== '/portal/login' && requestUser && requestUser === user) {
+      await showLogin(data?.reason === 'SESSION_REPLACED' ? data.error : '');
+    }
     const error = new Error(data?.error || 'No fue posible completar la solicitud.');
     error.status = response.status;
     error.reason = data?.reason;
@@ -76,43 +81,86 @@ async function api(path, body, method) {
   }
   return data;
 }
-async function stopCamera() {
-  cameraGeneration++;
-  if (scanner && scanning) {
-    scanning = false;
-    try { await scanner.stop(); } catch {
-      document.querySelectorAll('#reader video').forEach(video => video.srcObject?.getTracks().forEach(track => track.stop()));
-      scanner = null; $('reader').replaceChildren();
-    }
-  }
-  $('stop-camera').disabled = true;
-  $('start-camera').disabled = cameraStarting;
+async function refreshCameraDevices() {
+  if (!navigator.mediaDevices?.enumerateDevices) return;
+  try {
+    const devices = (await navigator.mediaDevices.enumerateDevices()).filter(item => item.kind === 'videoinput' && item.deviceId);
+    const select = $('camera-device'), selection = select.value;
+    select.replaceChildren(new Option('Selección automática', ''), ...devices.map((device, i) => new Option(device.label || ('Cámara ' + (i + 1)), device.deviceId)));
+    if (devices.some(device => device.deviceId === selection)) select.value = selection;
+    $('camera-picker').hidden = devices.length < 2;
+  } catch { /* Manual and automatic camera selection remain available. */ }
 }
-async function showLogin() {
-  guardRequest++; guardCursors = ['']; guardNext = null;
+function releaseVideoTracks() {
+  document.querySelectorAll('#reader video').forEach(video => {
+    video.srcObject?.getTracks().forEach(track => track.stop());
+  });
+}
+async function stopCamera() {
+  cameraGeneration++; presentationMarkedAt = null; cameraQueue?.reset();
+  $('stop-camera').disabled = true;
+  $('mark-presentation').disabled = true;
+  $('camera-device').disabled = true;
+  if (scanner && scanning) {
+    const owned = scanner;
+    scanner = null; scanning = false; cameraStopping = true;
+    $('start-camera').disabled = true;
+    try { await owned.stop(); } catch { releaseVideoTracks(); }
+    finally { cameraStopping = false; $('reader').replaceChildren(); }
+  } else if (cameraStarting) {
+    // A permission prompt cannot be cancelled by JavaScript. Close any stream
+    // already attached and let startCamera discard a late successful resolution.
+    releaseVideoTracks();
+  }
+  $('start-camera').disabled = cameraStarting || cameraStopping;
+  $('camera-device').disabled = cameraStarting || cameraStopping;
+  $('scanner-status').textContent = '';
+}
+
+async function checkSession() {
+  if (!user || document.hidden || !navigator.onLine || sessionCheck === user) return;
+  const checkedUser = user;
+  sessionCheck = checkedUser;
+  try { await api('/portal/me'); }
+  catch { /* api handles a confirmed 401; a network error is not a logout. */ }
+  finally { if (sessionCheck === checkedUser) sessionCheck = null; }
+}
+async function showLogin(message = '') {
+  clearInterval(sessionTimer);
+  $('workspace').hidden = true;
+  stopGuardRefresh(); guardRequest++; guardCursors = ['']; guardNext = null; guardPage = 0; guardTo = 0;
+  for (const id of ['guard-rows', 'guard-active-rows', 'guard-idle-rows', 'guard-stats']) $(id).replaceChildren();
+  for (const id of ['guard-count', 'guard-active-note']) $(id).textContent = '';
   clearAdminQr(); $('admin-qr-dialog').close(); $('edit-dialog').close(); editingUser = null;
   historyRequest++; clearTimeout(historyTimer); filteredHistory = []; historyQuery = '';
-  user = null; viewVersion++; clearInterval(qrTimer); await stopCamera();
+  user = null; viewVersion++; stopStudentQr(); await stopCamera();
   $('workspace').hidden = true; $('login').hidden = false; $('boot').hidden = true;
-  $('login-form').reset(); $('password').type = 'password'; $('password').value = '';
+  $('login-form').reset();
+  $('login-otp').required=false;$('login-otp-box').hidden=true;$('mfa-open').hidden=true; $('password').type = 'password'; $('password').value = '';
   $('show-password').checked = false; $('my-qr').removeAttribute('src');
   $('user-form').reset(); $('edit-form').reset(); clearHistoryFilters();
   userDirectory = []; $('user-filter').value = ''; $('user-state').value = 'all';
   for (const id of ['user-count', 'user-form-status', 'edit-status', 'credential-name', 'username',
     'history-count', 'login-error', 'shift-status', 'admin-qr-title', 'admin-qr-status']) $(id).textContent = '';
-  $('scan-result').removeAttribute('data-ok'); scanPauseUntil = 0;
+  $('scan-result').removeAttribute('data-ok'); delete $('scan-result').dataset.scanState;
+  $('scan-recent').replaceChildren(); $('scan-recent-details').hidden = true;
+  $('scan-metrics').textContent = ''; $('camera-capabilities').textContent = ''; cameraQueue?.reset();
   $('history-rows').replaceChildren();
   $('history-mobile').replaceChildren();
   $('user-rows').replaceChildren(); $('guard-rows').replaceChildren();
   $('guard-stats').replaceChildren();
+  for (const id of ['active', 'finished', 'idle']) $('guard-' + id + '-group').hidden = true;
   $('scan-result').textContent = ''; $('qr-value').value = ''; $('user-password').value = '';
   $('exception-form').reset(); $('exception-status').textContent = '';
   history = []; guards = [];
+  if (message) $('login-error').textContent = message;
 }
 function navLink(key) { return `<a href="#${key}"><span class="nav-symbol" aria-hidden="true">${links[key][1]}</span>${links[key][0]}</a>`; }
 async function enter(profile) {
   user = profile;
-  $('user-state').value = profile.demonstration ? 'demo' : 'all';
+  clearInterval(sessionTimer);
+  sessionTimer = setInterval(checkSession, 30_000);
+  $('user-state').value = 'active';
   $('login').hidden = true; $('workspace').hidden = false; $('boot').hidden = true;
   $('workspace').dataset.role = user.role;
   $('guard-shift-panel').hidden = user.role !== 'guard';
@@ -138,16 +186,24 @@ function credentialDeadline(result) {
   return performance.now() + Math.max(0, result.expiresAt - now);
 }
 function stat(label, value) { return `<div class="stat"><p>${escape(label)}</p><strong>${escape(value)}</strong></div>`; }
+function stopStudentQr() {
+  clearTimeout(qrTimer);
+  qrTimer = null;
+  const image = $('my-qr');
+  image.hidden = true;
+  image.removeAttribute('src');
+  $('qr-countdown').hidden = true;
+}
 async function navigate() {
   if (!user) return;
   clearAdminQr(); $('admin-qr-dialog').close();
+  stopGuardRefresh();
   const version = ++viewVersion;
   let key = location.hash.slice(1) || 'inicio';
   if (!allowed().includes(key)) key = allowed()[0] || 'inicio';
   await stopCamera();
   if (version !== viewVersion) return;
-  clearInterval(qrTimer);
-  $('my-qr').hidden = true;
+  stopStudentQr();
   for (const value of Object.values(views)) $(`${value}-view`).hidden = true;
   $(`${views[key]}-view`).hidden = false;
   closeMenu();
@@ -190,52 +246,74 @@ async function navigate() {
     } else if (key === 'history') {
       await loadHistory(true);
     } else if (key === 'qr') {
-      $('qr-expiry').textContent = '';
+      const live = $('qr-live');
+      const current = () => version === viewVersion && user && !document.hidden && navigator.onLine;
+      live.textContent = '';
       if (document.hidden) return;
       if (!navigator.onLine) {
-        $('status').textContent = 'La credencial se actualizará al volver la conexión.';
+        live.textContent = 'Sin conexión. El QR volverá cuando se restablezca.';
+        $('status').textContent = '';
         return;
       }
+      const startedAt = performance.now();
       let result;
       try {
         result = await api('/portal/qr');
       } catch (error) {
-        if (version === viewVersion && !document.hidden && navigator.onLine && (!error.status || error.status >= 500)) {
-          qrTimer = setTimeout(() => {
-            if (version === viewVersion && !document.hidden && navigator.onLine) navigate();
-          }, 5000);
+        if (current() && (!error.status || error.status >= 500)) {
+          qrTimer = setTimeout(() => { if (current()) navigate(); }, 5000);
         }
         throw error;
       }
-      if (version !== viewVersion || document.hidden) return;
-      const deadline = credentialDeadline(result);
+      if (!current()) return;
+      // A slow response must not extend the time the image is shown.
+      const deadline = credentialDeadline(result) - (performance.now() - startedAt);
+      const lifetime = result.expiresAt - (Number.isFinite(result.serverTime) ? result.serverTime : Date.now());
+      const image = $('my-qr'), countdown = $('qr-countdown'), progress = $('qr-progress');
+      let checking = false, nextCheck = performance.now() + 3000, lastSecond = -1;
+      let statusAvailable = true, renewing = false;
       $('credential-name').textContent = user.name;
-      $('my-qr').src = result.qrDataUrl; $('my-qr').hidden = false;
-      let checking = false, ticks = 0;
-      const tick = async () => {
-        if (version !== viewVersion || !user) return;
-        const left = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
-        $('qr-expiry').textContent = left ? `Válido por ${left} segundos` : 'QR vencido. Se renovará automáticamente.';
-        if (!left) $('my-qr').hidden = true;
-        if (checking) return;
-        if (!left || ++ticks % 3 === 0) {
-          checking = true;
-          try {
-            const state = left ? await api('/portal/qr/status', { token: result.token }) : { renew: true };
-            if (version === viewVersion && !document.hidden && !state.renew && performance.now() < deadline) $('my-qr').hidden = false;
-            if (version === viewVersion && !document.hidden && state.renew) {
-              $('my-qr').hidden = true;
-              await navigate();
-            }
-          } catch (error) {
-            if (version === viewVersion) {
-              $('my-qr').hidden = true;
-              $('qr-expiry').textContent = error.message;
-            }
-          } finally { checking = false; }
-        }
+      if (deadline > performance.now()) image.src = result.qrDataUrl;
+      const renew = message => {
+        if (renewing) return;
+        renewing = true;
+        stopStudentQr();
+        live.textContent = message;
+        qrTimer = setTimeout(() => { if (current()) navigate(); }, 300);
       };
-      tick(); qrTimer = setInterval(tick, 1000);
+      const tick = () => {
+        if (!current() || renewing) return;
+        const now = performance.now();
+        const remaining = deadline - now;
+        if (remaining <= 0) return renew('Renovando el QR…');
+        const seconds = Math.ceil(remaining / 1000);
+        if (seconds !== lastSecond) {
+          lastSecond = seconds;
+          $('qr-seconds').textContent = seconds + ' s';
+          countdown.dataset.urgency = seconds <= 4 ? 'now' : seconds <= 8 ? 'soon' : 'normal';
+        }
+        progress.value = Math.min(100, remaining / Math.max(1, lifetime) * 100);
+        countdown.hidden = image.hidden = !statusAvailable;
+        if (!checking && now >= nextCheck) {
+          checking = true;
+          nextCheck = now + 3000;
+          api('/portal/qr/status', { token: result.token }).then(state => {
+            if (!current() || renewing || performance.now() >= deadline) return;
+            if (state.renew) renew('QR utilizado. Generando otro…');
+            else {
+              statusAvailable = true;
+              live.textContent = '';
+            }
+          }).catch(() => {
+            if (!current() || renewing || performance.now() >= deadline) return;
+            statusAvailable = false;
+            image.hidden = countdown.hidden = true;
+            live.textContent = 'No se pudo verificar el QR. Reintentando…';
+          }).finally(() => { checking = false; });
+        }
+        qrTimer = setTimeout(tick, Math.min(100, remaining));
+      };
+      tick();
     } else if (key === 'users') {
       const result = await api('/portal/users');
       if (version !== viewVersion) return;
@@ -246,24 +324,15 @@ async function navigate() {
     if (version === viewVersion) $('status').textContent = '';
   } catch (error) { if (version === viewVersion) $('status').textContent = error.message; }
 }
-function profileLabel(row) {
-  if (row.role === 'admin') return 'Administrador';
-  if (row.role === 'guard') return 'Guardia';
-  const kind = String(row.tipoUsuario || '').trim();
-  if (/^(teacher|profesor|docente)$/i.test(kind)) return 'Docente';
-  return !kind || /^(member|student|estudiante)$/i.test(kind) ? 'Estudiante' : kind;
-}
-function displayRut(value) {
-  if (!value) return 'Sin RUT registrado';
-  const canonical = String(value).replace(/[.\s-]/g, '').toUpperCase();
-  return canonical.slice(0, -1).replace(/\B(?=(\d{3})+(?!\d))/g, '.') + '-' + canonical.slice(-1);
-}
 function filterUsers() {
   const normalize = value => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
   const search = normalize($('user-filter').value), state = $('user-state').value;
   const rut = /^[\d.k -]+$/.test(search) && search.replace(/[.\s-]/g, '');
   const rows = userDirectory.filter(row => {
     if (state === 'active' && !row.active || state === 'inactive' && row.active || state === 'missing' && row.rut) return false;
+    const issues = row.issues || [];
+    if (state === 'incomplete' && !issues.length) return false;
+    if (state === 'email' && !issues.some(issue => issue.startsWith('correo_'))) return false;
     if (state === 'demo' && !row.demonstration) return false;
     if (state === 'unlinked' && row.uid || state === 'mailbox' && row.recoverable) return false;
     return normalize([row.name, row.email, profileLabel(row)].join(' ')).includes(search) ||
@@ -275,7 +344,8 @@ function filterUsers() {
 $('user-filter').oninput = filterUsers;
 $('user-state').onchange = filterUsers;
 function renderUsers(rows) {
-  $('user-rows').innerHTML = rows.map(v => `<tr><td>${escape(v.name)}<small class="subvalue">${escape(displayRut(v.rut))}</small>${v.demonstration ? '<small class="subvalue">Demostración</small>' : ''}</td><td>${escape(v.email || 'Sin correo asociado')}${v.recoverable === false && v.email ? '<small class="subvalue">Sin buzón de recuperación</small>' : ''}</td><td>${escape(profileLabel(v))}</td><td><span class="badge ${v.active ? '' : 'bad'}">${v.active ? 'Activo' : 'Desactivado'}</span></td><td>${v.role === 'member' && v.active ? `<button type="button" data-qr-id="${escape(v.id)}">Ver QR</button> ` : ''}${v.uid ? `<button type="button" title="${v.active ? 'Impide el acceso de esta cuenta' : 'Permite nuevamente el acceso de esta cuenta'}" data-user-uid="${escape(v.uid)}" data-user-active="${v.active ? 'false' : 'true'}">${v.active ? 'Desactivar' : 'Activar'}</button>` : 'Sin cuenta'}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">No hay cuentas que coincidan con esta búsqueda.</td></tr>';
+  const issueLabels = {rut_faltante:'Falta RUT',rut_invalido:'RUT inválido',rut_no_canonico:'Formato de RUT pendiente',rut_duplicado:'RUT duplicado',correo_faltante:'Falta correo',correo_invalido:'Correo inválido',correo_no_canonico:'Formato de correo pendiente',correo_no_coincide:'Correo no coincide con Firebase',correo_duplicado:'Correo duplicado',sin_auth:'Sin cuenta de acceso',uid_ambiguo:'Cuenta ambigua',vinculo_incompleto:'Vínculo incompleto',nombre_invalido:'Falta nombre válido',rol_invalido:'Tipo o rol pendiente'};
+  $('user-rows').innerHTML = rows.map(v => `<tr><td>${escape(v.name)}<small class="subvalue">${escape(displayRut(v.rut))}</small>${v.issues?.length ? '<small class="subvalue">' + escape(v.issues.map(i => issueLabels[i] || i).join(' · ')) + '</small>' : ''}${v.demonstration ? '<small class="subvalue">Demostración</small>' : ''}</td><td>${escape(v.email || 'Sin correo asociado')}${v.recoverable === false && v.email ? '<small class="subvalue">Recuperación no disponible</small>' : ''}</td><td>${escape(profileLabel(v))}</td><td><span class="badge ${v.active ? '' : 'bad'}">${v.active ? 'Activo' : 'Desactivado'}</span></td><td>${v.role === 'member' && v.active ? `<button type="button" data-qr-id="${escape(v.id)}">Ver QR</button> ` : ''}${v.uid ? `<button type="button" title="${v.active ? 'Impide el acceso de esta cuenta' : 'Permite nuevamente el acceso de esta cuenta'}" data-user-uid="${escape(v.uid)}" data-user-active="${v.active ? 'false' : 'true'}">${v.active ? 'Desactivar' : 'Activar'}</button>` : 'Sin cuenta'}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">No hay cuentas que coincidan con esta búsqueda.</td></tr>';
   Array.from($('user-rows').rows).forEach((tr, index) => {
     if (!rows[index]) return;
     const button = document.createElement('button'); button.textContent = 'Editar'; button.type = 'button';
@@ -288,13 +358,17 @@ function renderUsers(rows) {
     tr.lastElementChild.append(button);
   });
   document.querySelectorAll('[data-qr-id]').forEach(button => button.addEventListener('click', async () => {
+    const input = window.prompt('Motivo para emitir un QR de reemplazo (entre 3 y 200 caracteres):');
+    if (input === null) return;
+    const reason = input.trim();
+    if (reason.length < 3 || reason.length > 200) { $('status').textContent = 'Indica un motivo de reemplazo entre 3 y 200 caracteres.'; return; }
     const request = ++adminQrRequest, version = viewVersion;
     button.disabled = true;
     clearInterval(adminQrTimer); $('admin-qr-image').hidden = true; $('admin-qr-image').removeAttribute('src');
     $('admin-qr-title').textContent = 'Credencial de acceso'; $('admin-qr-status').textContent = 'Cargando…';
     if (!$('admin-qr-dialog').open) $('admin-qr-dialog').showModal();
     try {
-      const result = await api(`/portal/student-qr/${encodeURIComponent(button.dataset.qrId)}`);
+      const result = await api(`/portal/student-qr/${encodeURIComponent(button.dataset.qrId)}`, { reason });
       if (request !== adminQrRequest || version !== viewVersion || user?.role !== 'admin') return;
       const deadline = credentialDeadline(result);
       $('admin-qr-title').textContent = result.name || 'Credencial de acceso';
@@ -344,12 +418,6 @@ async function loadHistory(reset = false, target = historyPage) {
     }
   }
 }
-function movementLabel(row) {
-  if (row.accessType === 'exit') return 'Salida';
-  if (row.accessType !== 'entry') return 'Sin movimiento';
-  if (row.validationMode === 'manual') return 'Entrada manual (excepción)';
-  return ['dynamic', 'static'].includes(row.validationMode) ? 'Entrada por QR' : 'Entrada';
-}
 function renderHistory() {
   const rows = history;
   $('history-count').textContent = `Página ${historyPage + 1} · ${rows.length} ${rows.length === 1 ? 'registro' : 'registros'}${!rows.length && historyNext ? ' · Hay más movimientos por consultar' : ''}`;
@@ -357,37 +425,114 @@ function renderHistory() {
   $('history-mobile').innerHTML = rows.map(v => `<details class="history-item"><summary><span><strong>${escape(v.name)}</strong><time>${escape(date(v.timestamp))}</time>${v.validationMode === 'manual' ? `<small class="subvalue">Excepción · ${escape(v.tipoUsuario || 'Sin clasificación')}</small>` : ''}</span><span class="badge ${v.authorized ? '' : 'bad'}">${v.authorized ? 'Autorizado' : 'Rechazado'}</span></summary><dl><dt>${v.rut ? 'RUT' : 'Identificador'}</dt><dd>${escape(v.rut || v.id)}</dd><dt>Movimiento</dt><dd>${movementLabel(v)}</dd><dt>Sede</dt><dd>${escape(v.sede)}</dd><dt>Tipo</dt><dd>${escape(v.tipoUsuario)}</dd><dt>Motivo</dt><dd>${escape(v.reason === 'ok' ? 'Acceso válido' : v.reason)}</dd><dt>Validó</dt><dd>${escape(v.validatedBy)}</dd></dl></details>`).join('') || '<p class="empty">No hay movimientos para mostrar en esta página.</p>';
   $('history-rows').innerHTML = rows.map(v => `<tr><td>${escape(date(v.timestamp))}</td><td>${escape(v.name)}<small class="subvalue">${escape(v.rut ? 'RUT ' + v.rut : v.id)}</small></td><td>${escape(v.sede || 'Sin sede')}</td><td>${escape(v.tipoUsuario || 'Sin tipo')}</td><td>${movementLabel(v)}</td><td><span class="badge ${v.authorized ? '' : 'bad'}">${v.authorized ? 'Autorizado' : 'Rechazado'}</span></td><td>${escape(v.reason === 'ok' ? 'Acceso válido' : v.reason)}</td><td>${escape(v.validatedBy || 'Sin registrar')}</td></tr>`).join('') || '<tr><td colspan="8" class="empty">No hay movimientos para estos filtros.</td></tr>';
 }
+let guardRefreshTimer, guardController;
+function stopGuardRefresh() {
+  clearTimeout(guardRefreshTimer);
+  guardController?.abort();
+  guardController = undefined;
+}
+function guardPanelVisible() {
+  return user?.role === 'admin' && !$('guards-view').hidden && !document.hidden;
+}
+function scheduleGuardRefresh() {
+  clearTimeout(guardRefreshTimer);
+  if (guardPanelVisible()) guardRefreshTimer = setTimeout(refreshGuardRoster, 45_000);
+}
+async function refreshGuardRoster() {
+  if (!guardPanelVisible()) return;
+  if (guardController || !navigator.onLine) { scheduleGuardRefresh(); return; }
+  const controller = guardController = new AbortController(), version = viewVersion;
+  const current = () => !controller.signal.aborted && version === viewVersion && guardPanelVisible();
+  try {
+    const response = await api('/portal/guards', undefined, 'GET', controller.signal);
+    if (current()) renderGuards(Array.isArray(response.data) ? response.data : null, true);
+  } catch {
+    if (current()) $('guard-active-note').textContent = 'No se pudo actualizar la lista de turnos activos. Puede estar desactualizada.';
+  } finally {
+    if (guardController === controller) {
+      guardController = undefined;
+      if (current()) scheduleGuardRefresh();
+    }
+  }
+}
 async function loadGuardReport(reset = false, target = guardPage) {
   const request = ++guardRequest, version = viewVersion;
   if (reset) { guardCursors = ['']; target = 0; guardTo = Date.now(); }
   if (target < 0) return;
+  stopGuardRefresh();
+  const controller = guardController = new AbortController();
   const params = new URLSearchParams({ limit: '5', to: String(guardTo) });
   if (guardCursors[target]) params.set('cursor', guardCursors[target]);
   $('guard-prev').disabled = $('guard-next').disabled = true;
   $('guard-count').textContent = 'Cargando turnos…';
   $('guard-stats').replaceChildren();
   try {
-    const result = await api(`/portal/guard-report?${params}`);
-    if (request !== guardRequest || version !== viewVersion || !user) return;
+    const [report, roster] = await Promise.allSettled([
+      api(`/portal/guard-report?${params}`, undefined, 'GET', controller.signal),
+      api('/portal/guards', undefined, 'GET', controller.signal),
+    ]);
+    if (controller.signal.aborted || request !== guardRequest || version !== viewVersion || !user) return;
+    const rosterData = roster.status === 'fulfilled' && Array.isArray(roster.value.data) ? roster.value.data : null;
+    if (report.status === 'rejected') {
+      guards = [];
+      renderGuards(rosterData);
+      $('guard-finished-group').hidden = true;
+      $('guard-count').textContent = report.reason.message;
+      return;
+    }
+    const result = report.value;
     guards = result.data; guardPage = target; guardNext = result.nextCursor;
     $('guard-stats').innerHTML = guardStats(result.guardCounts);
-    renderGuards();
+    renderGuards(rosterData);
     $('guard-count').textContent = `Página ${target + 1} · ${guards.length} turnos${guards.some(v => v.countsComplete === false) ? ' · Conteo parcial: se muestran mínimos, no totales definitivos.' : ''}`;
     $('guard-prev').disabled = target === 0; $('guard-next').disabled = !guardNext;
   } catch (error) {
     if (request === guardRequest && version === viewVersion) {
-      guards = []; $('guard-rows').replaceChildren(); $('guard-count').textContent = error.message;
+      guards = []; $('guard-count').textContent = error.message;
+    }
+  } finally {
+    if (guardController === controller) {
+      guardController = undefined;
+      scheduleGuardRefresh();
     }
   }
 }
-function renderGuards() {
-  guards = guards.map(v => v.countsComplete === false ? { ...v, approvedAccesses: `≥ ${v.approvedAccesses}`, rejectedAccesses: `≥ ${v.rejectedAccesses}`, totalAccesses: `≥ ${v.totalAccesses} (parcial)` } : v);
-  $('guard-rows').innerHTML = guards.map(v => `<tr><td>${escape(v.name)}<small class="subvalue">${escape(v.id)}</small></td><td>${escape(v.email || 'Sin correo asociado')}</td><td>${v.shiftActive ? '<span class="badge">Activo</span>' : v.shiftId ? '<span class="badge bad">Finalizado</span>' : 'Sin turno'}</td><td>${escape(date(v.startTimestamp))}</td><td>${escape(date(v.endTimestamp))}</td><td>${escape(v.approvedAccesses)}</td><td>${escape(v.rejectedAccesses)}</td><td>${escape(v.totalAccesses)}</td></tr>`).join('') || '<tr><td colspan="8" class="empty">No hay guardias registrados.</td></tr>';
+function renderGuards(roster, activeOnly = false) {
+  const rows = guards.map(v => v.countsComplete === false ? { ...v, approvedAccesses: `≥ ${v.approvedAccesses}`, rejectedAccesses: `≥ ${v.rejectedAccesses}`, totalAccesses: `≥ ${v.totalAccesses} (parcial)` } : v);
+  const renderRows = records => records.map(v => `<tr><td>${escape(v.name)}<small class="subvalue">${escape(v.id)}</small></td><td>${escape(v.email || 'Sin correo asociado')}</td><td>${v.shiftActive ? '<span class="badge">Activo</span>' : v.shiftId ? '<span class="badge bad">Finalizado</span>' : 'Sin turno'}</td><td>${escape(date(v.startTimestamp))}</td><td>${escape(date(v.endTimestamp))}</td><td>${escape(v.approvedAccesses)}</td><td>${escape(v.rejectedAccesses)}</td><td>${escape(v.totalAccesses)}</td></tr>`).join('');
+  const buckets = { active: [], finished: [], idle: [] };
+  for (const row of rows) {
+    buckets[row.shiftActive ? 'active' : row.shiftId ? 'finished' : 'idle'].push(row);
+  }
+  const empty = text => `<tr><td colspan="8" class="empty">${text}</td></tr>`;
+  const isSameShift = (guard, row) => guard.id === row.id &&
+    (guard.activeShift.id && row.shiftId
+      ? guard.activeShift.id === row.shiftId
+      : guard.activeShift.startTimestamp != null && guard.activeShift.startTimestamp === row.startTimestamp);
+  const active = roster === null ? buckets.active : roster.filter(guard => guard.activeShift).map(guard => {
+    const counts = buckets.active.find(row => isSameShift(guard, row));
+    return {
+      ...guard, shiftId: guard.activeShift.id, startTimestamp: guard.activeShift.startTimestamp,
+      shiftActive: true, approvedAccesses: counts?.approvedAccesses ?? '—',
+      rejectedAccesses: counts?.rejectedAccesses ?? '—', totalAccesses: counts?.totalAccesses ?? '—',
+    };
+  });
+  $('guard-active-note').textContent = roster === null
+    ? 'No se pudo consultar la lista completa de turnos activos. Solo se muestran los disponibles en esta página.'
+    : active.some(row => row.totalAccesses === '—') ? '—: conteo no disponible en esta página del historial.' : '';
+  $('guard-active-rows').innerHTML = renderRows(active) ||
+    (roster === null ? '' : empty('No hay turnos activos.'));
+  $('guard-active-group').hidden = false;
+  if (activeOnly) return;
+  $('guard-rows').innerHTML = renderRows(buckets.finished) || empty('No hay turnos finalizados en esta página.');
+  $('guard-idle-rows').innerHTML = renderRows(buckets.idle);
+  $('guard-finished-group').hidden = false;
+  $('guard-idle-group').hidden = !buckets.idle.length;
 }
 function guardStats(counts) {
   return stat('Guardias registrados', counts?.total ?? 'No disponible')
-    + stat('Guardias activos', counts?.active ?? 'No disponible')
-    + stat('Guardias inactivos', counts?.inactive ?? 'No disponible');
+    + stat('Guardias habilitados', counts?.active ?? 'No disponible')
+    + stat('Guardias desactivados', counts?.inactive ?? 'No disponible');
 }
 let shiftRequest = 0, shiftOperator, exceptionOperator, shiftActive = false;
 function syncExceptionButton() {
@@ -438,112 +583,93 @@ async function changeShift(action) {
   }
   if (user === operator && !$('home-view').hidden) await loadGuardShift(message);
 }
-function scanRejectionMessage(reason) {
-  switch (reason) {
-    case 'qr expired': return 'El QR venció. Pide que te muestren la credencial actualizada.';
-    case 'qr already used': return 'Este QR ya se utilizó. Revisa el último ingreso antes de volver a escanear.';
-    case 'GUARD_NOT_ON_SHIFT': return 'Inicia tu turno para validar ingresos.';
-    case 'cooldown active':
-    case 'COOLDOWN_ACTIVE': return 'Hay un ingreso reciente. Revisa el último registro.';
-    case 'ambiguous registry': return 'Hay varios perfiles para este RUT. Solicita la revisión del padrón a administración.';
-    case 'registry changed': return 'El padrón cambió durante el registro. Revisa el RUT y vuelve a intentarlo.';
-    case 'user disabled': return 'La credencial está desactivada. Deriva la consulta a administración.';
-    case 'guard disabled': return 'Tu cuenta de guardia está desactivada. Contacta a administración.';
-    case 'user not found': return 'La persona no tiene una credencial registrada.';
-    case 'invalid qr format': return 'La cámara leyó un contenido incompleto. Mantén el QR estable y vuelve a intentar.';
-    case 'invalid qr signature': return 'La lectura no coincide con la firma del QR. Verifica enfoque, brillo y distancia.';
-    case 'invalid qr payload': return 'La cámara obtuvo un QR incompleto. Acerca o aleja lentamente la credencial.';
-    case 'token expired': return 'El QR expiró. Solicita o muestra el código vigente nuevamente.';
-    case 'invalid qr lifetime': return 'La vigencia del QR no coincide con la del servidor. Solicita una credencial actualizada.';
-    case 'static qr disabled': return 'Presenta el QR vigente del portal.';
-    default: return 'Consulta el motivo en el historial de portería.';
+function showScanResult(message, state) {
+  const notice = $('scan-result'), previous = $('scan-recent');
+  if (notice.textContent && notice.dataset.scanState) {
+    const entry = document.createElement('li');
+    entry.textContent = notice.textContent;
+    previous.prepend(entry);
+    while (previous.children.length > 6) previous.lastElementChild.remove();
+    $('scan-recent-details').hidden = false;
+  }
+  notice.textContent = message;
+  notice.dataset.scanState = state;
+  if (state === 'accepted' || state === 'rejected') notice.dataset.ok = String(state === 'accepted');
+  else notice.removeAttribute('data-ok');
+}
+function normalizeScanToken(value) {
+  let token = String(value || '').trim();
+  if (token.length > 4096) return '';
+  if (/^https?:\/\//i.test(token)) {
+    try { const url = new URL(token); token = url.searchParams.get('token') || url.searchParams.get('qr') || token; }
+    catch { return ''; }
+  }
+  return token && token.length <= 4096 ? token : '';
+}
+function showScanTiming(sample, started, responded) {
+  if (!sample || !Number.isFinite(responded)) return;
+  const details = $('scan-metrics');
+  const show = n => Number.isFinite(n) ? Math.max(0, Math.round(n)) + ' ms' : 'No medido';
+  const delay = sample.timing && Number.isFinite(sample.timing.markedAt) ? sample.timing.started - sample.timing.markedAt : null;
+  const rendered = performance.now();
+  details.textContent = [
+    'Presentación a inicio de decodificación: ' + show(delay),
+    'Decodificación de la imagen: ' + show(sample.timing?.duration),
+    'Espera en cola: ' + show(started - sample.receivedAt),
+    'Solicitud y respuesta: ' + show(responded - started),
+    'Actualización del DOM: ' + show(rendered - responded)
+  ].join(' · ');
+}
+async function validate(value, sample = null) {
+  if (busy || !user) return;
+  if (!navigator.onLine) {
+    showScanResult('Sin conexión. No se ha enviado la validación.', 'offline');
+    cameraQueue?.reset();
+    return;
+  }
+  const token = normalizeScanToken(value);
+  if (!token) { showScanResult('Lectura incompleta o demasiado larga. Presenta el QR del portal.', 'rejected'); return; }
+  busy = true; $('validate-button').disabled = true;
+  $('camera-device').disabled = true;
+  const version = viewVersion, generation = cameraGeneration;
+  const current = () => version === viewVersion && (!sample || generation === cameraGeneration) && !document.hidden;
+  const started = performance.now();
+  let responded;
+  $('scanner-status').textContent = 'Validando. El último resultado sigue visible.';
+  try {
+    const result = await api('/validate', { qr: token, type: 'entry' });
+    responded = performance.now();
+    if (!current()) return;
+    if (result?.ok !== true || result.accessType !== 'entry') throw new Error('Respuesta de validación incompleta.');
+    showScanResult('Entrada autorizada: ' + (result.name || result.studentUid || 'Credencial validada'), 'accepted');
+    $('qr-value').value = '';
+  } catch (error) {
+    responded = performance.now();
+    if (!current()) return;
+    if (error.reason === 'ACCESS_PUBLICATION_PENDING') {
+      showScanResult('Ingreso registrado. La auditoría está pendiente. Evita repetir el escaneo.', 'audit');
+    } else if (error.reason === 'ACCESS_AUDIT_BLOCKED') {
+      showScanResult('No se registró un nuevo ingreso. Hay un movimiento anterior pendiente de auditoría.', 'audit');
+    } else if (error.reason === 'GUARD_OPERATION_BUSY') {
+      showScanResult('Guardia ocupado. El ingreso no se registró.', 'rejected');
+    } else if ([400, 403, 404, 409].includes(error.status)) {
+      showScanResult('Ingreso rechazado. ' + scanRejectionMessage(error.reason || error.message), 'rejected');
+    } else if (!navigator.onLine) {
+      showScanResult('Sin conexión. No hay confirmación del ingreso; consulta el historial antes de repetir.', 'offline');
+    } else {
+      showScanResult('Sin confirmación del servidor. Revisa el historial antes de repetir el escaneo.', 'server');
+    }
+  } finally {
+    busy = false;
+    $('validate-button').disabled = false;
+    $('camera-device').disabled = cameraStarting || cameraStopping;
+    if (current()) { $('scanner-status').textContent = ''; showScanTiming(sample, started, responded); }
+    const next = cameraQueue?.take();
+    if (next && scanning && user?.role === 'guard' && !document.hidden && !$('scan-view').hidden) void validate(next.token, next);
   }
 }
 
-async function validate(value) {
-  if (busy || !user) return;
-  if (!navigator.onLine) { $('scan-result').removeAttribute('data-ok'); $('scan-result').textContent = 'Sin conexión. No se ha enviado la validación.'; return; }
-  busy = true; $('validate-button').disabled = true;
-  const version = viewVersion;
-  $('scan-result').textContent = 'Validando…'; $('scan-result').removeAttribute('data-ok');
-  try {
-    let token = value.trim();
-    if (/^https?:\/\//.test(token)) { const url = new URL(token); token = url.searchParams.get('token') || url.searchParams.get('qr') || token; }
-    if (!token || token.length > 4096) {
-      $('scan-result').textContent = 'Lectura incompleta o demasiado larga. Presenta el QR del portal.';
-      return;
-    }
-    const result = await api('/validate', { qr: token, type: 'entry' });
-    if (version !== viewVersion) return;
-    if (result?.ok !== true || result.accessType !== 'entry') throw new Error('Respuesta de validación incompleta.');
-    $('scan-result').dataset.ok = 'true'; $('scan-result').textContent = `Entrada autorizada: ${result.name || result.studentUid}`;
-    $('qr-value').value = '';
-  } catch (error) {
-    if (version !== viewVersion) return;
-    const notice = $('scan-result');
-    if (error.reason === 'ACCESS_PUBLICATION_PENDING') {
-      notice.textContent = 'Ingreso registrado. La auditoría está pendiente. Evita repetir el escaneo.';
-    } else if (error.reason === 'GUARD_OPERATION_BUSY') {
-      notice.textContent = 'Guardia ocupado. El ingreso no se registró.';
-    } else if ([400, 403, 404, 409].includes(error.status)) {
-      notice.dataset.ok = 'false';
-      notice.textContent = 'Ingreso rechazado. ' + scanRejectionMessage(error.reason || error.message);
-    } else {
-      notice.textContent = 'Sin confirmación del servidor. Revisa el historial antes de repetir el escaneo.';
-    }
-  }
-  finally {
-    busy = false;
-    $('validate-button').disabled = false;
-    scanPauseUntil = performance.now() + 1500;
-  }
-}
-$('login-form').addEventListener('submit', async event => {
-  event.preventDefault(); $('login-button').disabled = true; $('login-error').textContent = '';
-  try { const data = await api('/portal/login', { email: $('email').value.trim(), password: $('password').value }); $('password').value = ''; await enter(data.user); }
-  catch (error) { $('login-error').textContent = error.message; }
-  finally { $('login-button').disabled = false; }
-});
-const resetDialog = $('reset-dialog');
-let resetRequest = 0;
-$('reset-password').onclick = () => {
-  $('reset-email').value = $('email').value.trim();
-  $('reset-email').readOnly = false;
-  $('reset-status').textContent = '';
-  $('reset-send').disabled = false;
-  resetDialog.showModal();
-  $('reset-email').focus();
-};
-$('reset-close').onclick = () => resetDialog.close();
-resetDialog.addEventListener('close', () => {
-  resetRequest++;
-  $('reset-form').reset();
-  $('reset-status').textContent = '';
-});
-$('reset-form').onsubmit = async event => {
-  event.preventDefault();
-  const send = $('reset-send'), input = $('reset-email'), feedback = $('reset-status');
-  if (send.disabled) return;
-  const request = ++resetRequest;
-  const email = input.value.trim();
-  input.readOnly = send.disabled = true;
-  feedback.textContent = 'Procesando solicitud…';
-  try {
-    const result = await api('/portal/password-reset', { email });
-    if (request !== resetRequest || !resetDialog.open) return;
-    feedback.textContent = result.message;
-    $('email').value = email;
-    $('password').value = '';
-    $('login-error').textContent = '';
-    $('reset-close').focus();
-  } catch (error) {
-    if (request !== resetRequest || !resetDialog.open) return;
-    feedback.textContent = error.message;
-    input.readOnly = send.disabled = false;
-    input.focus();
-  }
-};
-$('show-password').onchange = () => { $('password').type = $('show-password').checked ? 'text' : 'password'; };
+installAuthUi({ $, api, enter });
 $('logout').onclick = async () => {
   $('logout').disabled = true;
   try {
@@ -622,7 +748,7 @@ $('user-form').onsubmit = async event => {
   const operator = user, selected = $('user-role').value;
   try {
     await api('/portal/users', { name: $('user-name').value.trim(), rut: $('user-rut').value.trim(),
-      email: $('user-email').value.trim(), password: $('user-password').value,
+      email: $('user-email').value.trim(), password: $('user-password').value, demonstration: $('user-demonstration').checked,
       role: selected === 'teacher' ? 'member' : selected, tipoUsuario: selected === 'teacher' ? 'Docente' : 'Estudiante' });
     if (operator !== user) return;
     $('user-form').reset(); $('user-form-status').textContent = 'Usuario creado correctamente.'; await navigate();
@@ -652,6 +778,8 @@ $('exception-form').onsubmit = async event => {
     if (error.reason === 'ACCESS_PUBLICATION_PENDING') {
       notice.textContent = 'Ingreso registrado. La auditoría está pendiente. Evita repetir la excepción.';
       form.reset();
+    } else if (error.reason === 'ACCESS_AUDIT_BLOCKED') {
+      notice.textContent = 'No se registró un nuevo ingreso. Hay un movimiento anterior pendiente de auditoría.';
     } else if (error.reason === 'GUARD_OPERATION_BUSY') {
       notice.textContent = 'Hay otra operación en curso. Espera antes de volver a intentar.';
     } else if ([400, 403, 404, 409].includes(error.status)) {
@@ -666,89 +794,110 @@ $('exception-form').onsubmit = async event => {
   }
 };
 $('stop-camera').onclick = stopCamera;
-$('start-camera').onclick = async () => {
-  if (cameraStarting || scanning || user?.role !== 'guard') return;
-  if (!window.isSecureContext) { $('scan-result').textContent = 'La cámara requiere una conexión HTTPS segura.'; return; }
-  if (!navigator.mediaDevices?.getUserMedia) { $('scan-result').textContent = 'Este navegador no permite acceder a la cámara. Puedes utilizar el campo de código QR.'; return; }
-  cameraStarting = true;
-  const generation = ++cameraGeneration;
-  $('start-camera').disabled = true; $('scan-result').textContent = '';
-  const version = viewVersion;
-  try {
-    if (!window.Html5Qrcode) throw new Error('El lector QR no pudo cargarse. Actualiza la página.');
-    scanner ||= new Html5Qrcode('reader', { formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE] });
-    let lastCode = '', lastSeen = -Infinity, candidateCode = '', candidateCount = 0, candidateAt = -Infinity;
-    function onDecoded(value) {
-      if (!scanning || generation !== cameraGeneration || document.hidden) return;
-      const now = performance.now();
-      // A QR held in front of the lens is one presentation, even after the
-      // feedback pause. Re-arm when it leaves the frame or a new one is read.
-      if (value === lastCode && now - lastSeen < 1000) {
-        lastSeen = now;
-        candidateCount = 0;
-        return;
-      }
-      if (now < scanPauseUntil || busy) return;
-      if (value !== candidateCode || now - candidateAt > 900) {
-        candidateCode = value;
-        candidateCount = 1;
-        candidateAt = now;
-        return;
-      }
-      candidateCount++;
-      candidateAt = now;
-      if (candidateCount < 2) return;
-      candidateCount = 0;
-      lastCode = value;
-      lastSeen = now;
-      void validate(value);
-    }
-    const mobileCamera = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-    const cameraConfig = mobileCamera
-      ? { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 }, focusMode: { ideal: 'continuous' } }
-      : { width: { ideal: 1920 }, height: { ideal: 1080 } };
-    await scanner.start(
-      mobileCamera ? { facingMode: { ideal: 'environment' } } : { facingMode: { ideal: 'user' } },
-      {
-        fps: 20,
-        aspectRatio: 1.777,
-        disableFlip: true,
-        videoConstraints: cameraConfig,
-        qrbox: (width, height) => {
-          const side = Math.max(140, Math.min(380, Math.floor(Math.min(width, height) * 0.82)));
-          return { width: side, height: side };
-        }
-      },
-      onDecoded
-    );
-    scanning = true; $('stop-camera').disabled = false;
-    const video = $('reader').querySelector('video');
-    if (video) { video.setAttribute('playsinline', ''); video.muted = true; }
-    if (version !== viewVersion || !user || document.hidden || generation !== cameraGeneration) await stopCamera();
-  } catch (error) {
-    if (version === viewVersion && generation === cameraGeneration) {
-      const detail = String(error?.name || error || '');
-      $('scan-result').textContent = /NotAllowed|PermissionDenied/.test(detail) ? 'Permiso de cámara denegado. Revisa los permisos del navegador.' : /NotFound|DevicesNotFound/.test(detail) ? 'No se encontró una cámara disponible.' : /NotReadable|TrackStart/.test(detail) ? 'La cámara está ocupada o no se puede iniciar. Cierra otras aplicaciones que la utilicen.' : 'No se pudo abrir la cámara. Puedes utilizar el campo de código QR.';
-    }
-  } finally { cameraStarting = false; $('start-camera').disabled = scanning; }
+$('start-camera').onclick = startCamera;
+$('camera-device').onchange = async () => {
+  if (!scanning || busy) return;
+  await stopCamera();
+  if (!document.hidden && !$('scan-view').hidden) await startCamera();
 };
+$('mark-presentation').onclick = () => {
+  if (!scanning) return;
+  presentationMarkedAt = performance.now();
+  $('scanner-status').textContent = 'Presentación marcada. Muestra el QR ahora.';
+};
+navigator.mediaDevices?.addEventListener?.('devicechange', refreshCameraDevices);
+
+async function startCamera() {
+  if (cameraStarting || cameraStopping || scanning || user?.role !== 'guard' || document.hidden || $('scan-view').hidden) return;
+  if (!window.isSecureContext) { showScanResult('La cámara requiere una conexión HTTPS segura.', 'camera'); return; }
+  if (!navigator.mediaDevices?.getUserMedia) { showScanResult('Este navegador no permite acceder a la cámara. Puedes utilizar el campo de código QR.', 'camera'); return; }
+  cameraStarting = true;
+  const generation = ++cameraGeneration, version = viewVersion;
+  const active = () => generation === cameraGeneration && version === viewVersion && !document.hidden && user?.role === 'guard' && !$('scan-view').hidden;
+  $('start-camera').disabled = true;
+  $('camera-device').disabled = true;
+  $('scanner-status').textContent = 'Abriendo cámara.';
+  try {
+    if (!window.Html5Qrcode) throw new Error('Lector no disponible.');
+    const tools = await import('/js/camera-scan.mjs');
+    if (!active()) return;
+    cameraQueue = tools.scanQueue();
+    const preferRear = navigator.maxTouchPoints > 0 || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+    const cameras = tools.cameraChoices($('camera-device').value, preferRear);
+    let failure;
+    for (const camera of cameras) {
+      if (!active()) return;
+      const owned = new Html5Qrcode('reader', { formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE] });
+      scanner = owned;
+      const timing = tools.observeDecoder(owned);
+      try {
+        await owned.start(camera.input, { fps: 15, disableFlip: false, qrbox: tools.squareRegion,
+          ...(camera.constraints ? { videoConstraints: camera.constraints } : {}) }, value => {
+          const decode = timing();
+          if (!active() || !scanning || !navigator.onLine) return;
+          const token = normalizeScanToken(value);
+          const waiting = cameraQueue.waiting();
+          const sample = cameraQueue.offer(token, performance.now(), busy, decode ? { ...decode, markedAt: presentationMarkedAt } : null);
+          if (sample || cameraQueue.waiting() !== waiting) presentationMarkedAt = null;
+          if (sample) void validate(sample.token, sample);
+        });
+      } catch (error) {
+        failure = error; scanner = null; releaseVideoTracks(); $('reader').replaceChildren();
+        if (!tools.shouldTryFallback(error)) break;
+        continue;
+      }
+      scanning = true;
+      if (!active()) { await stopCamera(); return; }
+      const video = $('reader').querySelector('video'), track = video?.srcObject?.getVideoTracks?.()[0];
+      if (video) { video.setAttribute('playsinline', ''); video.muted = true; }
+      const settings = track?.getSettings?.() || {};
+      if ($('camera-device').value && typeof camera.input !== 'string') $('camera-device').value = '';
+      $('camera-capabilities').textContent = settings.width && settings.height ? 'Resolución activa: ' + settings.width + ' × ' + settings.height : 'Resolución decidida por el navegador.';
+      try {
+        const capabilities = track?.getCapabilities?.();
+        if (capabilities?.focusMode?.includes('continuous')) {
+          void track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+        }
+      } catch { /* Some Safari/Firefox implementations omit track capabilities. */ }
+      $('stop-camera').disabled = false; $('mark-presentation').disabled = false;
+      $('scanner-status').textContent = 'Cámara activa. Presenta el QR centrado y sin reflejos.';
+      void refreshCameraDevices();
+      return;
+    }
+    if (active()) showScanResult(tools.cameraError(failure), 'camera');
+  } catch { if (active()) showScanResult('No se pudo abrir la cámara. Puedes utilizar el campo de código QR.', 'camera'); }
+  finally {
+    cameraStarting = false;
+    if (!scanning) $('scanner-status').textContent = '';
+    $('start-camera').disabled = scanning || cameraStopping;
+    $('camera-device').disabled = cameraStopping;
+  }
+}
+
 function updateConnection() {
   syncExceptionButton();
   $('connection-status').hidden = navigator.onLine;
   $('connection-status').textContent = navigator.onLine ? '' : 'Sin conexión. No se pueden confirmar accesos ni cambios.';
 }
 function connectionChanged() {
+  cameraQueue?.reset();
   updateConnection();
-  if (user?.role === 'member' && !document.hidden && !$('qr-view').hidden) navigate();
+  if (user && !document.hidden && !$('qr-view').hidden) navigate();
 }
 window.addEventListener('offline', connectionChanged);
 window.addEventListener('online', connectionChanged);
+window.addEventListener('online', checkSession);
+window.addEventListener('focus', checkSession);
 updateConnection();
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { if (user && !$('qr-view').hidden) viewVersion++; stopCamera(); clearInterval(qrTimer); $('my-qr').hidden = true; clearAdminQr(); $('admin-qr-dialog').close(); }
-  else if (user && !$('qr-view').hidden) navigate();
+  if (document.hidden) { if (user && !$('qr-view').hidden) viewVersion++; stopCamera(); stopStudentQr(); clearAdminQr(); $('admin-qr-dialog').close(); }
+  else {
+    checkSession();
+    scheduleGuardRefresh();
+    if (user && !$('qr-view').hidden) navigate();
+  }
 });
 window.addEventListener('hashchange', navigate);
-window.addEventListener('pagehide', () => { stopCamera(); clearInterval(qrTimer); });
+window.addEventListener('pagehide', () => { viewVersion++; stopGuardRefresh(); stopCamera(); stopStudentQr(); });
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
 api('/portal/me').then(data => enter(data.user)).catch(async error => { await showLogin(); if (!error.message.includes('Inicia sesion')) $('login-error').textContent = error.message; });

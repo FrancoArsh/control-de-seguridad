@@ -1,0 +1,28 @@
+# OBJ-12. Bloqueos y recuperación conservadora
+
+## Qué se bloquea
+
+- La cola local por guardia ordena llamadas del mismo proceso. No concede autoridad sin el bloqueo distribuido.
+- guardOperationLocks/{guardId} coordina validación QR, excepción manual, inicio/cierre de turno, desactivación e identidad del guardia. Una operación se identifica por dueño aleatorio, versión, identificador de proceso, tipo y marcas del servidor de aplicación.
+- directoryLocks/profiles coordina altas, cambios de perfil o rol, MFA, migraciones/importaciones y otras operaciones de directorio. Firebase Auth y RTDB siguen siendo servicios distintos; la liberación de un bloqueo no reconcilia una cuenta huérfana por sí sola.
+- Las transacciones de estado de acceso y su publicación pendiente resuelven duplicidad por persona. No son el mismo mecanismo que el bloqueo por guardia. La publicación usa el ID estable del evento y sólo retira el pendiente que publicó.
+
+## Comportamiento ante interrupciones
+
+Se espera hasta cinco segundos para obtener autoridad, incluidas la cola local y la comunicación con Firebase. Un fallo en esa etapa no inicia la operación y la API puede responder GUARD_OPERATION_BUSY. Una adquisición que termina tarde se libera sólo si todavía coincide la propiedad exacta. Un trabajo ya admitido no pierde el bloqueo por un temporizador, porque sus escrituras podrían estar en vuelo. La renovación cada diez segundos es señal de salud, no un permiso para tomar el control.
+
+La adquisición y liberación comparan propiedad y versión. Una liberación tardía no borra una versión posterior. El ciclo se publica en el canal estructurado control-seguridad.lock; activar LOCK_LIFECYCLE_LOGS=true para éxito normal cuando haya recolección local. La espera vencida, la renovación fallida y las marcas prolongadas se distinguen. Los avisos sobre espera vencida sin indicios de atasco son métricas, no alertas críticas. Los avisos de marcas inmóviles por más de 60 segundos, pérdida de renovación o liberación no confirmada se agregan por alcance sin RUT, correo, ID de guardia ni cuerpo de la solicitud. La alerta de antigüedad se observa al intentar adquirir el bloqueo; no se afirma que existe un servicio externo siempre activo.
+
+Al recibir SIGTERM/SIGINT, el servidor deja de admitir nuevas operaciones y espera las ya admitidas. Si se agota el plazo, no borra los bloqueos que no puede confirmar; se requiere manejo de incidente. No combinar pausas largas, reconexiones automáticas y borrado de un bloqueo por edad: una operación antigua que sigue viva podría sobrescribir datos. El diseño preserva exclusión aun si una pausa supera el intervalo de alerta. No se afirma que un token de lock de RTDB pueda, por sí solo, cercar escrituras arbitrarias del SDK administrativo.
+
+## Recuperación autorizada
+
+1. Identificar el entorno e incidente. Hacer vista previa con node scripts/recover-staging-guard-lock.mjs --project=ID --guard=ID_OPERATIVO o --project=ID --directory=true. El runtime exige configuración explícita de proyecto, URL y credencial; no cae por defecto en principal.
+2. Antes de cualquier liberación detener y comprobar **todos** los escritores: instancias HTTP, despliegues reiniciables, recuperación del outbox, automatizaciones, scripts y terminales. Aislar los procesos antiguos de Firebase; un proceso pausado no cuenta como detenido. Si no se puede comprobar, conservar el bloqueo. Nunca usar un reinicio prometido como prueba de que terminó el escritor.
+3. Revisar vínculo Auth, perfiles, auditoría y pendientes; proteger un respaldo. En un alta interrumpida antes de RTDB puede quedar un UID de Auth sin perfil. No reasignarlo, recrearlo ni borrarlo por nombre o coincidencia de correo; reconciliar un UID exacto y su auditoría con el operador autorizado. En accesos, recuperar los pendientes con su identificador original, no volver a autorizar el ingreso.
+4. Solamente en **emulador aislado** puede ejecutarse la liberación con --apply=true --writers-stopped=true --owner=VALOR --version=VALOR --plan=HUELLA --incident=REFERENCIA. Un bloqueo anterior sin versión usa legacy. La vista se ata al proyecto, namespace, ruta y contenido completo del bloqueo, incluida la última renovación. La mutación compara otra vez y deja auditoría en la misma transacción. No se libera un bloqueo reciente. El proyecto principal y Render no tienen borrado automático ni escritura habilitada por esta herramienta.
+5. Si alguna vez se requiere actuar en un entorno remoto, pedir autorización separada y preparar una operación de mantenimiento con exclusión de todos los escritores comprobada, copia previa, doble control y prueba en aislamiento. No reanudar la infraestructura hasta confirmar que conserva las relaciones, el historial y la unicidad; si el caso es ambiguo escalar a revisión en lugar de forzar la recuperación.
+
+## Evidencia reproducible
+
+test/guard-operation-emulator.test.mjs comprueba dos clientes de Firebase independientes, pausa frente a cierre/desactivación y rechazo de tomar un bloqueo huérfano automáticamente; simula red sin respuesta; termina un subproceso realmente tras adquirir el bloqueo de directorio (con Auth Emulator habilitado crea primero un UID sintético y demuestra que limpiar el bloqueo no borra el UID incompleto), valida vista obsoleta/reciente y recuperación auditada sobre un namespace demo, y prueba el drenaje controlado. Las pruebas de acceso y de recuperación de respaldos cubren que publicar de nuevo el mismo pendiente no duplique ingresos. Un ensayo institucional extremo a extremo, incluido un proveedor Auth remoto durante un alta interrumpida, no se da por ejecutado.

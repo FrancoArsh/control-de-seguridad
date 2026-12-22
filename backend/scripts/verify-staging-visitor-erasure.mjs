@@ -15,13 +15,13 @@ const app = initializeApp({ credential: cert(account), projectId: project, datab
 const run = getDatabase(app).ref('privacyTestRuns').child(randomUUID());
 const db = { ref: path => path ? run.child(path) : run };
 try {
-  await run.child('guards/guard').set({ active: true });
+  await run.child('guards/guard').set({ active: true, authUid:'guard-uid', rut:'99999999-9' });
   await run.child('guardShifts/shift').set({ guardId: 'guard', active: true });
   const visitors = ['12345678-5', '11111111-1'].map((rut, i) => ({
     id: 'manual-' + createHash('sha256').update(rut).digest('hex'), name: 'Visita sintética ' + i, rut
   }));
   for (const v of visitors) {
-    const decision = await commitManualAccess(db, { userId: v.id, visitor: { name: v.name, rut: v.rut }, reason: 'Ensayo de privacidad',
+    const decision = await commitManualAccess(db, { actor:{uid:'guard-uid',guardId:'guard',shiftId:'shift'}, userId: v.id, visitor: { name: v.name, rut: v.rut }, reason: 'Ensayo de privacidad',
       type: 'entry', eventId: db.ref('accessHistory').push().key, sessionId: 'turno',
       audit: { guardId: 'guard', shiftId: 'shift', validatedById: 'guard-uid', validatedByName: 'Guardia sintético', validatedByRole: 'guard' } });
     assert.equal(decision.ok, true);
@@ -33,7 +33,7 @@ try {
       for (const v of expected) {
         const event = result.data.find(e => e.id === v.id);
         assert.equal(event.validationMode, 'manual');
-        assert.equal(event.rut, v.rut);
+        assert.equal(event.rut, role === 'admin' ? v.rut : '');
         assert.equal(event.name, v.name);
       }
     }

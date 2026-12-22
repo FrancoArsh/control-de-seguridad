@@ -51,3 +51,103 @@ test('two backend clients serialize access, closure and guard revocation', { tim
     assert.equal((await db.ref('guardOperationLocks/guard/owner').get()).val(), 'orphan');
   } finally { await db.ref().remove(); await deleteApp(first); await deleteApp(second); }
 });
+
+test('OBJ-12: conexión que no responde queda acotada y no ejecuta la operación', { timeout: 10000 }, async () => {
+  let complete, entered = false, transactions = 0;
+  const ref = { on() {}, off() {}, get: () => new Promise(resolve => { complete = resolve; }),
+    transaction() { transactions++; throw Error('No debe intentar adquirir después del plazo'); } };
+  const start = Date.now();
+  await assert.rejects(withGuardOperation({ref: () => ref}, 'timeout', 'pause', async () => { entered = true; }), GuardOperationBusy);
+  assert.ok(Date.now() - start < 8000);
+  complete({ val: () => null });
+  await delay(100);
+  assert.equal(entered, false);
+  assert.equal(transactions, 0);
+});
+
+test('OBJ-12: muerte de escritor deja recibo, recuperación exige vista vigente y conserva operaciones separadas', { timeout: 60000 }, async () => {
+  const { spawn, execFile } = await import('node:child_process');
+  const { once } = await import('node:events');
+  const { promisify } = await import('node:util');
+  const host = process.env.FIREBASE_DATABASE_EMULATOR_HOST;
+  assert.match(host || '', /^(127\.0\.0\.1|localhost):\d+$/);
+  const project = 'demo-lock-crash-' + Date.now();
+  const databaseURL = 'http://' + host + '/?ns=' + project;
+  const app = initializeApp({ projectId: project,databaseURL },project);
+  const db = getDatabase(app);
+  const { getAuth } = await import('firebase-admin/auth');
+  const labAuth = /^(127\.0\.0\.1|localhost):\d+$/.test(process.env.FIREBASE_AUTH_EMULATOR_HOST || '') ? getAuth(app) : null;
+  const fixtureUid = 'orphan-before-publish';
+  const env = { ...process.env, GCLOUD_PROJECT: project, GOOGLE_CLOUD_PROJECT: project, FIREBASE_DATABASE_URL: databaseURL,
+                 FIREBASE_SERVICE_ACCOUNT: '', GOOGLE_APPLICATION_CREDENTIALS:'' };
+  const script = [
+    "import {initializeApp} from 'firebase-admin/app';",
+    "import {getDatabase} from 'firebase-admin/database';",
+    "import {getAuth} from 'firebase-admin/auth';",
+    "import {withDirectoryOperation} from './dist/guard-operation.js';",
+    "const app=initializeApp({projectId:process.env.GCLOUD_PROJECT,databaseURL:process.env.FIREBASE_DATABASE_URL});",
+    "await withDirectoryOperation(getDatabase(app),async()=>{if(process.env.FIREBASE_AUTH_EMULATOR_HOST)await getAuth(app).createUser({uid:'orphan-before-publish',email:'lock-drill@example.test',password:'LocalOnly-1234!'});process.send({ready:true});await new Promise(()=>{setInterval(()=>{},500);});});"
+  ].join('\n');
+  const child = spawn(process.execPath,['--input-type=module','-e',script],{env,stdio:['ignore','ignore','ignore','ipc']});
+  const call = async (...args) => {
+    const { stdout } = await promisify(execFile)(process.execPath,['scripts/recover-staging-guard-lock.mjs',
+      '--project='+project,'--directory=true',...args],{env,timeout:15000});
+    return JSON.parse(stdout);
+  };
+  try {
+    const fired = await Promise.race([once(child,'message'),once(child,'exit').then(([code]) => { throw Error('Writer exited: '+code); })]);
+    assert.deepEqual(fired[0],{ready:true});
+    const initial = await call();
+    assert.ok(initial.occupied&&initial.owner&&initial.version!=='legacy');
+    const stopped = once(child,'exit');
+    child.kill();
+    await stopped;
+    if(labAuth) {
+      assert.equal((await labAuth.getUser(fixtureUid)).uid,fixtureUid);
+      assert.equal((await db.ref('portalProfiles/'+fixtureUid).get()).exists(),false);
+    }
+    const aliveApply = ['--apply=true','--writers-stopped=true','--incident=DRILL-OBJ12','--owner='+initial.owner,'--version='+initial.version,'--plan='+initial.plan];
+    await assert.rejects(call(...aliveApply),/es reciente/);
+    // Simulate the elapsed outage only after the real worker has terminated.
+    await db.ref('directoryLocks/profiles/heartbeatAt').set(Date.now()-120000);
+    const ready = await call();
+    await assert.rejects(call(...aliveApply),/vista previa cambió/);
+    await db.ref('portalProfiles/unrelated').set({role:'member',id:'existing'});
+    const result = await call(...aliveApply.slice(0,-1),'--plan='+ready.plan);
+    assert.equal(result.released,true);
+    assert.equal((await db.ref('adminAuditLog/'+result.audit+'/version').get()).val(),ready.version);
+    assert.equal((await db.ref('portalProfiles/unrelated/id').get()).val(),'existing');
+    if(labAuth)assert.equal((await labAuth.getUser(fixtureUid)).uid,fixtureUid,'No borrar la cuenta Auth durante la recuperación del bloqueo');
+    const {withDirectoryOperation} = await import('../dist/guard-operation.js');
+    assert.equal(await withDirectoryOperation(db,async()=> 'new writer admitted'),'new writer admitted');
+    assert.equal((await db.ref('directoryLocks/profiles').get()).exists(),false);
+  } finally {
+    if(child.exitCode===null&&!child.killed)child.kill();
+    if(labAuth)await labAuth.deleteUser(fixtureUid).catch(()=>{});
+    await db.ref().remove(); await deleteApp(app);
+  }
+});
+
+test('OBJ-12: cierre ordenado acaba trabajo ya admitido y rechaza trabajo nuevo', { timeout: 15000 }, async () => {
+  const {beginOperationDrain,waitForOperationDrain,withDirectoryOperation}=await import('../dist/guard-operation.js');
+  const host = process.env.FIREBASE_DATABASE_EMULATOR_HOST;
+  assert.match(host||'',/^(127\.0\.0\.1|localhost):\d+$/);
+  const project='demo-operation-drain-'+Date.now();
+  const app=initializeApp({projectId:project,databaseURL:'http://'+host+'/?ns='+project},project);
+  const db=getDatabase(app);
+  try {
+    let entered,finish;
+    const gate=new Promise(resolve=>{finish=resolve;});
+    const atWork=new Promise(resolve=>{entered=resolve;});
+    const work=withDirectoryOperation(db, async ()=>{entered(); await gate; return 'finished';});
+    await atWork;
+    beginOperationDrain();
+    await assert.rejects(withGuardOperation(db,'never','shutdown', async()=>assert.fail('do not admit')),GuardOperationBusy);
+    assert.equal(await waitForOperationDrain(20),false);
+    assert.equal((await db.ref('directoryLocks/profiles').get()).exists(),true);
+    finish();
+    assert.equal(await waitForOperationDrain(5000),true);
+    assert.equal(await work,'finished');
+    assert.equal((await db.ref('directoryLocks/profiles').get()).exists(),false);
+  } finally { await db.ref().remove();await deleteApp(app); }
+});

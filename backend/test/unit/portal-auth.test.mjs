@@ -19,9 +19,11 @@ test('recuperación distingue servicio caído de cuenta desconocida y no redirig
   assert.equal(resetResult('EMAIL_NOT_FOUND', 400), 'accepted');
   assert.equal(resetResult('USER_DISABLED', 400), 'accepted');
   assert.equal(resetResult('INVALID_API_KEY', 400), 'unavailable');
-  assert.equal(resetResult('RESET_PASSWORD_EXCEED_LIMIT', 400), 'limited');
+  assert.equal(resetResult('RESET_PASSWORD_EXCEED_LIMIT', 400), 'accepted');
   assert.equal(resetResult(), 'unavailable');
-  assert.equal(resetResult('TOO_MANY_ATTEMPTS_TRY_LATER', 400), 'limited');
+  assert.equal(resetResult(undefined, 429), 'accepted');
+  assert.equal(resetResult(undefined, 503), 'unavailable');
+  assert.equal(resetResult('TOO_MANY_ATTEMPTS_TRY_LATER', 400), 'accepted');
   assert.equal(authEndpoint('sendOobCode', {}), null);
   assert.equal(authEndpoint('sendOobCode', { FIREBASE_AUTH_EMULATOR_HOST: 'remote:9099' }), null);
   assert.equal(authEndpoint('sendOobCode', { NODE_ENV: 'staging', FIREBASE_AUTH_EMULATOR_HOST: 'localhost:9099' }), null);

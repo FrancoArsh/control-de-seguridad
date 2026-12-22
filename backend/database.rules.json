@@ -8,6 +8,9 @@
     "accessHistory": {
       ".indexOn": ["timestamp", "id", "studentUid", "guardId", "shiftId"]
     },
+    "staffAccessState": {
+      "$role": { ".indexOn": ["_pendingAccess/status"] }
+    },
     "accessState": {
       ".indexOn": ["_pendingAccess/status", "_pendingAccess/event/id"]
     },

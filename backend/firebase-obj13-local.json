@@ -1,0 +1,1 @@
+{"database":{"rules":"database.rules.json"},"emulators":{"singleProjectMode":false,"database":{"host":"127.0.0.1","port":9913},"ui":{"enabled":false},"hub":{"port":4513},"logging":{"port":4613}}}

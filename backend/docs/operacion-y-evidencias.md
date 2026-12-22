@@ -33,20 +33,12 @@
 ### Recuperación de credenciales
 
 - Los respaldos redactados no restauran tokens ni PIN porque esos valores son secretos operativos.
-- Después de una restauración se debe ejecutar `npm run credentials:recovery -- --apply=true` contra la base recuperada, entregar el archivo generado por un canal seguro y eliminarlo después de confirmar la rotación.
-- La operación se inicia con `npm run credentials:recovery` en modo `preview`; la prueba reproducible en Emulator es `npm run emulator:recovery`.
+- Después de una restauración, invalidar sesiones, rotar claves y restablecer Auth por el procedimiento OBJ-07. No habilitar PIN heredados.
 - La recuperación debe quedar registrada con responsable, fecha, alcance, confirmación de entrega y comprobación de acceso posterior.
 
 ### Comandos operativos
 
-- Respaldo redactado: `npm run backup:staging -- --output=./backups/staging`.
-- Vista previa de retención: `npm run retention:preview -- --retention-days=90`.
-- Aplicación aprobada: `npm run retention:apply -- --retention-days=90`.
-- Vista previa de restauración: `npm run restore:preview -- --file=./backups/staging/rtdb.json`.
-- Restauración aprobada: `npm run restore:apply -- --file=./backups/staging/rtdb.json`.
-- Prueba completa sobre Emulator: `npm run emulator:ops`.
-
-La retención y la restauración comienzan siempre en modo `preview`; `--apply=true` es una decisión explícita y debe quedar respaldada por un registro de aprobación.
+Ver ejemplos y controles de destino en el [procedimiento OBJ-07](backup-disaster-recovery-obj07.md). Para repetir el simulacro aislado, desde backend: npm run drill:backup. No restaurar sesiones ni regenerar PIN heredados.
 
 ## Pruebas y evidencias para TIH184
 

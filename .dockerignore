@@ -21,3 +21,6 @@ frontend/js/**
 !frontend/js/portal.js
 !frontend/js/html5-qrcode.min.js
 !frontend/js/report.mjs
+!frontend/js/camera-scan.mjs
+!frontend/js/portal-format.mjs
+!frontend/js/portal-auth.mjs

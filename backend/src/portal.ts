@@ -1,5 +1,10 @@
-import { authEndpoint, localMailbox, requestPasswordReset, validEmail } from './portal-auth';
-import { collections, isRole, normalizeRut, writeProfile, DuplicateRut } from './registry';
+import { auditRecord } from './security-audit';
+import { createQrSessionService, newPortalQrGrant, staff, type QrBinding } from './qr-session';
+import { createAuthRate } from './auth-rate';
+import { adminMfa, MfaFailure } from './admin-mfa';
+import { inspectDirectory } from './identity-directory';
+import { authEndpoint, localMailbox, requestPasswordReset, normalizeEmail, validEmail } from './portal-auth';
+import { collections, isRole, normalizeRut, exceptionEvidenceId, writeProfile, DuplicateRut } from './registry';
 import { Router, Request, Response, NextFunction } from 'express';
 import { getAuth } from 'firebase-admin/auth';
 import type { Database } from 'firebase-admin/database';
@@ -7,18 +12,20 @@ import crypto from 'crypto';
 import axios from 'axios';
 import PDFDocument from 'pdfkit';
 import { startShift, endShift, activeShiftForGuard } from './shifts';
-import { withGuardOperation, GuardOperationBusy } from './guard-operation';
+import { withDirectoryOperation, withGuardOperation, GuardOperationBusy } from './guard-operation';
+import { resolvePortalIdentity } from './portal-roles';
 import { readGuardReport } from './guard-report';
 import { readGuardSummary } from './guard-summary';
 import { HistoryInputError, readHistoryPage } from './history';
 import { commitManualAccess } from './manual-access';
-import { AccessPublicationPending, validDatabaseKey } from './access-transaction';
+import { SELF_VALIDATION_MESSAGE, GUARD_IDENTITY_REVIEW_MESSAGE } from './access-transaction';
+import { AccessAuditBlocked, AccessPublicationPending, validDatabaseKey, credentialStatePath, type StaffCredentialRole } from './access-transaction';
 
 type Profile = { uid: string; id: string; role: 'admin' | 'guard' | 'member'; name: string; demonstration?: boolean };
-type SessionIdentity = Profile & { sessionVersion?: string; validSince: number };
 function publicProfile({ uid, id, role, name, demonstration }: Profile): Profile {
   return { uid, id, role, name, ...(demonstration ? { demonstration: true } : {}) };
 }
+class DirectoryAuthorizationLost extends Error {}
 const cookieName = 'control_session';
 const digest = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
 function sessionCookie(req: Request) {
@@ -35,27 +42,26 @@ function sessionKey(req: Request) {
   return raw && /^[a-f0-9]{64}$/.test(raw) ? digest(raw) : null;
 }
 
-export function installPortal(app: Router, db: Database, qr: (id: string) => Promise<any>, qrStatus: (id: string, token: string) => Promise<{ renew: boolean }>) {
+export function installPortal(app: Router, db: Database, qr: (id: string, role: StaffCredentialRole | undefined, binding: QrBinding) => Promise<any>, qrStatus: (id: string, token: string, role?: StaffCredentialRole) => Promise<{ renew: boolean }>) {
   const router = Router();
+  const mfa=adminMfa(db);
+  const qrSession=createQrSessionService(db);
   const cookieOptions = { httpOnly: true, secure: ['production', 'staging'].includes(process.env.NODE_ENV || ''), sameSite: 'strict' as const, path: '/' };
-  const attempts = new Map<string, { count: number; until: number }>();
-  const RESET_WINDOW_MS = 15 * 60_000;
-  const SESSION_MAX_AGE_MS = 6 * 60 * 60_000;
-
-  function requestKey(req: Request, email = '') {
-    return `${req.ip || 'unknown'}:${email.toLowerCase()}`;
+  const rate=createAuthRate(db,process.env.AUTH_RATE_KEY || process.env.JWT_SECRET || '');
+  const SESSION_MAX_AGE_MS=6*60*60_000;
+  const rateTimer=setInterval(()=>void rate.cleanup().catch(()=>undefined),5*60_000);
+  rateTimer.unref?.();
+  async function budget(req:Request,res:Response,operation:Parameters<typeof rate.consume>[0],account:string){
+    try{
+      const limit=await rate.consume(operation,req.ip||'unknown',account);
+      if(limit.allowed)return true;
+      res.status(429).set('Retry-After',String(limit.retryAfter)).json({ok:false,error:'Demasiadas solicitudes. Intenta nuevamente más tarde.'});
+    }catch{
+      void rate.refused().catch(()=>undefined);
+      res.status(503).json({ok:false,error:'Operación temporalmente no disponible. Intenta nuevamente.'});
+    }
+    return false;
   }
-
-  function registerAttempt(key: string, max = 10) {
-    const now = Date.now();
-    for (const [storedKey, value] of attempts) if (value.until <= now) attempts.delete(storedKey);
-    const current = attempts.get(key) || { count: 0, until: now + RESET_WINDOW_MS };
-    if (current.count >= max || attempts.size > 10000) return false;
-    current.count += 1;
-    attempts.set(key, current);
-    return true;
-  }
-
   const sessionCleanupTimer = setInterval(() => {
     void db.ref('portalSessions').orderByChild('expiresAt').endAt(Date.now()).limitToFirst(500).get()
       .then(snapshot => {
@@ -70,33 +76,6 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
   }, 5 * 60_000);
   sessionCleanupTimer.unref?.();
 
-  async function profile(uid: string): Promise<SessionIdentity | null> {
-    let mapping, validSince: number;
-    try {
-      const [identity, snapshot] = await Promise.all([getAuth().getUser(uid), db.ref(`portalProfiles/${uid}`).get()]);
-      if (identity.disabled) return null;
-      validSince = identity.tokensValidAfterTime ? Date.parse(identity.tokensValidAfterTime) : 0;
-      mapping = snapshot.val();
-    } catch (error: any) {
-      if (error.code === 'auth/user-not-found') return null;
-      throw error;
-    }
-    // Existing accounts use their Auth UID as the database key. Migrations can supply an explicit mapping.
-    if (mapping?.active === false) return null;
-    const candidates = mapping ? [[mapping.role, mapping.id]] : [['admin', uid], ['guard', uid], ['member', uid]];
-    for (const [role, id] of candidates) {
-      if (!isRole(role) || !validDatabaseKey(id)) continue;
-      const collection = collections[role];
-      const value = (await db.ref(`${collection}/${id}`).get()).val();
-      if (value && value.active !== false && (!value.authUid || value.authUid === uid) && (role !== 'admin' || value.role === 'admin')) {
-        return { uid, id, role, validSince, name: String(value.name || id),
-          demonstration: value.demonstration === true,
-          ...(mapping?.sessionVersion ? { sessionVersion: mapping.sessionVersion } : {}) };
-      }
-    }
-    return null;
-  }
-
   app.use(async (req: Request, res: Response, next: NextFunction) => {
     const key = sessionKey(req);
     if (!key) return next();
@@ -106,10 +85,17 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
     }
     try {
       const session = (await db.ref(`portalSessions/${key}`).get()).val();
-      if (session?.expiresAt > Date.now()) {
-        const current = await profile(session.uid);
+      if (session?.expiresAt > Date.now() && validDatabaseKey(session.uid)) {
+        const activeKey = (await db.ref(`portalActiveSessions/${session.uid}`).get()).val();
+        if (activeKey !== key) {
+          // Keep the old record until it expires so all clients get the same reason.
+          // Do not clear the cookie here: a delayed response could clear a newer cookie.
+          if (activeKey) res.locals.portalSessionReplaced = true;
+          return next();
+        }
+        const current = await resolvePortalIdentity(db, session.uid);
         if (current && current.id === session.id && current.role === session.role && current.sessionVersion === session.sessionVersion &&
-            current.validSince === session.validSince) {
+            current.validSince === session.validSince && await mfa.permits(current,session.mfaVersion)) {
           (req as any).portal = publicProfile(current);
           if (current.role === 'admin') (req as any).admin = { uid: current.uid, name: current.name };
           if (current.role === 'guard') (req as any).guard = { id: current.id, name: current.name };
@@ -132,26 +118,37 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
     if (!validEmail(email) || typeof password !== 'string' || !password || password.length > 1024) {
       return res.status(400).json({ ok: false, error: 'Completa el correo y la contraseña.' });
     }
-    const now = Date.now();
-    const attemptKey = requestKey(req, email);
-    if (!registerAttempt(attemptKey)) return res.status(429).json({ ok: false, error: 'Demasiados intentos. Espera 15 minutos.' });
+    if(!await budget(req,res,'login',email))return;
     const endpoint = authEndpoint('signInWithPassword');
     if (!endpoint) return res.status(503).json({ ok: false, error: 'El administrador debe configurar Firebase Authentication.' });
     try {
       const result = await axios.post(endpoint, { email, password, returnSecureToken: true }, { timeout: 10000, maxRedirects: 0 });
       const identity = await getAuth().verifyIdToken(result.data.idToken, true);
-      const current = await profile(identity.uid);
+      const current = await resolvePortalIdentity(db, identity.uid);
       if (!current) return res.status(403).json({ ok: false, error: 'Tu cuenta no tiene un perfil habilitado. Contacta al administrador.' });
       if (identity.auth_time * 1000 < current.validSince) return res.status(401).json({ ok: false, error: 'Vuelve a iniciar sesión.' });
+      const mfaVersion=await mfa.login(current,req.body?.otp);
       const value = crypto.randomBytes(32).toString('hex');
       const maxAge = SESSION_MAX_AGE_MS;
-      await db.ref(`portalSessions/${digest(value)}`).set({ ...current, expiresAt: now + maxAge });
+      const key = digest(value);
       const oldKey = sessionKey(req);
-      if (oldKey) await db.ref(`portalSessions/${oldKey}`).remove();
+      // Publish the session and change the account's active key in one atomic write.
+      // Competing logins cannot leave two active keys; the last committed login wins.
+      await db.ref().update({
+        [`portalSessions/${key}`]: { ...current, ...(mfaVersion?{mfaVersion}:{}), expiresAt: Date.now() + maxAge },
+        [`portalActiveSessions/${current.uid}`]: key,
+        [credentialStatePath(current.id,staff(current.role))+'/qrGrant']:newPortalQrGrant(current,key),
+        [credentialStatePath(current.id,staff(current.role))+'/qrReplacement']:null,
+        ...(oldKey && oldKey !== key ? { [`portalSessions/${oldKey}`]: null } : {})
+      });
       res.cookie(name, value, { ...cookieOptions, maxAge });
-      attempts.delete(attemptKey);
+      await rate.clearSuccessfulLogin(email).catch(()=>undefined);
       return res.json({ ok: true, user: publicProfile(current) });
     } catch (error: any) {
+      if(error instanceof MfaFailure){
+        if(error.status===429)res.set('Retry-After','300');
+        return res.status(error.status).json({ok:false,reason:error.reason,error:error.message});
+      }
       const code = error.response?.data?.error?.message || '';
       if (['INVALID_LOGIN_CREDENTIALS', 'EMAIL_NOT_FOUND', 'INVALID_PASSWORD', 'USER_DISABLED'].includes(code)) {
         return res.status(401).json({ ok: false, error: 'Correo o contraseña incorrectos, o cuenta deshabilitada.' });
@@ -160,16 +157,43 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
     }
   });
 
+
+  router.post('/mfa/:operation', async (req,res)=>{
+    if(req.headers['x-portal-request']!=='1')return res.status(403).json({ok:false,error:'Solicitud no autorizada.'});
+    const email=normalizeEmail(req.body?.email),password=req.body?.password;
+    if(!email||typeof password!=='string'||!password||password.length>1024)return res.status(400).json({ok:false,error:'Ingresa tu correo y contraseña.'});
+    const endpoint=authEndpoint('signInWithPassword');
+    if((process.env.ADMIN_MFA_MODE||'off')==='off'||!endpoint)return res.status(503).json({ok:false,error:'La configuración del segundo factor no está activa aquí.'});
+    if(!await budget(req,res,'mfa',email))return;
+    const invalid=()=>res.status(401).json({ok:false,error:'No se pudo validar la identidad administrativa.'});
+    try{
+      const result=await axios.post(endpoint,{email,password,returnSecureToken:true},{timeout:10000,maxRedirects:0});
+      const identity=await getAuth().verifyIdToken(result.data.idToken,true);
+      const current=await resolvePortalIdentity(db,identity.uid);
+      const age=Date.now()-identity.auth_time*1000;
+      if(!current||current.role!=='admin'||identity.email_verified!==true||age< -2000||age>60_000||
+        identity.auth_time*1000<current.validSince)return invalid();
+      const fields=await mfa.operate(current,req.params.operation,req.body||{});
+      return res.json({ok:true,...fields});
+    }catch(error:any){
+      if(error instanceof MfaFailure){
+        if(error.status===429)res.set('Retry-After','300');
+        return res.status(error.status).json({ok:false,reason:error.reason,error:error.message});
+      }
+      if(error.response?.status===400||error.code==='auth/id-token-revoked')return invalid();
+      // Never log the body, provider response or secret-bearing errors.
+      return res.status(503).json({ok:false,error:'No se pudo procesar el segundo factor.'});
+    }
+  });
   router.post('/password-reset', async (req, res) => {
     if (req.headers['x-portal-request'] !== '1') return res.status(403).json({ ok: false, error: 'Solicitud no autorizada.' });
-    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const email = normalizeEmail(req.body?.email) || '';
     if (!validEmail(email)) return res.status(400).json({ ok: false, error: 'Ingresa un correo electrónico válido.' });
     const generic = { ok: true, message: process.env.FIREBASE_AUTH_EMULATOR_HOST
       ? 'Modo local. Si la cuenta existe, el enlace estará en el emulador de Firebase. No se envían correos reales.'
-      : 'Si la cuenta está habilitada, recibirás un enlace para cambiar tu contraseña. Revisa también la carpeta de spam.' };
+      : 'Si el correo corresponde a una cuenta habilitada y podemos procesar la solicitud, recibirás un enlace. Revisa también la carpeta de spam.' };
     const unavailable = () => res.status(503).json({ ok: false, error: 'La recuperación no está disponible. Intenta más tarde o contacta a administración.' });
-    const limited = () => res.status(429).set('Retry-After', '900').json({ ok: false, error: 'Demasiadas solicitudes. Intenta de nuevo en 15 minutos.' });
-    if (!registerAttempt(requestKey(req, 'reset'), 20) || !registerAttempt('reset-email:' + digest(email), 3)) return limited();
+    if(!await budget(req,res,'reset',email))return;
     const endpoint = authEndpoint('sendOobCode');
     if (!endpoint) return unavailable();
     if (!process.env.FIREBASE_AUTH_EMULATOR_HOST && localMailbox(email)) {
@@ -177,54 +201,43 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
     }
     const outcome = await requestPasswordReset(email, endpoint);
     if (outcome === 'unavailable') return unavailable();
-    if (outcome === 'limited') return limited();
     return res.json(generic);
   });
   router.post('/logout', async (req, res) => {
     if (req.headers['x-portal-request'] !== '1') return res.sendStatus(403);
     try {
       const key = sessionKey(req);
-      if (key) await db.ref(`portalSessions/${key}`).remove();
+      if(key){
+        const old=(await db.ref('portalSessions/'+key).get()).val();
+        if(validDatabaseKey(old?.id)&&isRole(old?.role))await qrSession.dropIfOwned(old.id,staff(old.role),key);
+        await db.ref('portalSessions/'+key).remove();
+      }
       const name = sessionCookie(req);
       if (name) res.clearCookie(name, cookieOptions);
       res.json({ ok: true });
     } catch { res.status(503).json({ ok: false, error: 'No se pudo cerrar la sesion. Reintenta.' }); }
   });
-  router.use((req, res, next) => (req as any).portal ? next() : res.status(401).json({ ok: false, error: 'Inicia sesion para continuar.' }));
+  router.use((req, res, next) => {
+    if ((req as any).portal) return next();
+    if (res.locals.portalSessionReplaced) {
+      return res.status(401).json({ ok: false, reason: 'SESSION_REPLACED', error: 'Tu cuenta inició sesión en otro navegador o dispositivo.' });
+    }
+    return res.status(401).json({ ok: false, error: 'Inicia sesion para continuar.' });
+  });
   router.get('/me', (req, res) => res.json({ ok: true, user: (req as any).portal }));
 
-  router.use('/users', (req, res, next) => {
-    if ((req as any).portal?.role !== 'admin') return res.status(403).json({ ok: false, error: 'Solo administradores pueden gestionar usuarios.' });
-    next();
+  router.use('/users', async (req, res, next) => {
+    const admin=(req as any).portal;
+    if(admin?.role !== 'admin') return res.status(403).json({ok:false,error:'Solo administradores pueden gestionar usuarios.'});
+    if(await budget(req,res,req.method==='GET'?'admin-read':'admin-write',admin.uid))next();
   });
 
   router.get('/users', async (_req, res) => {
     try {
-      const [students, guards, admins] = await Promise.all([
-        db.ref('students').get(), db.ref('guards').get(), db.ref('admins').get()
-      ]);
-      const data: any[] = [];
-      for (const [snapshot, role] of [[students, 'member'], [guards, 'guard'], [admins, 'admin']] as const) {
-        snapshot.forEach(child => {
-          const row = child.val() || {}, id = child.key!;
-          data.push({ id, name: row.name || id, rut: row.rut || '', sede: row.sede || '',
-            tipoUsuario: row.tipoUsuario || row.role || '', email: row.email || null, demonstration: row.demonstration === true,
-            role, active: row.active !== false, uid: row.authUid || (role === 'admin' ? id : null) });
-        });
-      }
-      // Resolve legacy records in bounded Auth batches, never one remote request per row.
-      const missing = [...new Set<string>(data.filter(row => !row.email && row.uid).map(row => row.uid))];
-      const emails = new Map<string, string>();
-      for (let offset = 0; offset < missing.length; offset += 100) {
-        try {
-          const result = await getAuth().getUsers(missing.slice(offset, offset + 100).map(uid => ({ uid })));
-          for (const account of result.users) if (account.email) emails.set(account.uid, account.email);
-        } catch { console.warn('No se pudieron consultar los correos de un lote de perfiles.'); }
-      }
-      for (const row of data) {
-        if (!row.email) row.email = emails.get(row.uid) || null;
-        row.recoverable = Boolean(row.uid && validEmail(row.email) && !localMailbox(row.email));
-      }
+      const data = (await inspectDirectory(db, getAuth())).map(({ profile, authEmail, ...row }) => ({
+        ...row, email: row.email || (row.linkOk ? authEmail : null)
+      }));
+      res.setHeader('Cache-Control', 'no-store');
       return res.json({ ok: true, count: data.length, data });
     } catch { return res.status(503).json({ ok: false, error: 'No se pudo cargar la lista de usuarios.' }); }
   });
@@ -257,10 +270,15 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
   });
 
   router.post('/users', async (req, res) => {
-    const email = String(req.body?.email || '').trim().toLowerCase();
+    const email = normalizeEmail(req.body?.email) || '';
     const name = String(req.body?.name || '').trim();
     const role = String(req.body?.role || 'member').trim().toLowerCase();
     const password = req.body?.password;
+    const demoInput = req.body?.demonstration;
+    if (demoInput !== undefined && typeof demoInput !== 'boolean') {
+      return res.status(400).json({ ok: false, error: 'La marca de demostración debe ser verdadera o falsa.' });
+    }
+    const demonstration = demoInput === true;
     const rut = normalizeRut(req.body?.rut);
     if (!rut) return res.status(400).json({ ok: false, error: 'El RUT es obligatorio y debe incluir un dígito verificador válido.' });
     if (!process.env.FIREBASE_AUTH_EMULATOR_HOST && localMailbox(email)) {
@@ -270,12 +288,13 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
     if (role === 'member' && !['Estudiante', 'Docente'].includes(memberType)) {
       return res.status(400).json({ ok: false, error: 'Tipo de credencial inválido.' });
     }
-    if (typeof req.body?.email !== 'string' || !validEmail(email) || typeof req.body?.name !== 'string' || !name || name.length > 120 || !isRole(role) || typeof password !== 'string' || password.length < 12 || password.length > 1024) {
+    if (typeof req.body?.email !== 'string' || !validEmail(email) || typeof req.body?.name !== 'string' || name.length < 2 || name.length > 120 || !isRole(role) || typeof password !== 'string' || password.length < 12 || password.length > 1024) {
       return res.status(400).json({ ok: false, error: 'Correo, nombre, rol y una contraseña de al menos 12 caracteres son obligatorios.' });
     }
     if (req.body?.id) return res.status(400).json({ ok: false, error: 'El identificador se genera automaticamente.' });
     try {
       const id = await writeProfile(db, rut, null, async () => {
+        if ((await resolvePortalIdentity(db, (req as any).portal.uid))?.role !== 'admin') throw new DirectoryAuthorizationLost();
         const authUser = await getAuth().createUser({ email, password, displayName: name, disabled: false });
         const id = authUser.uid;
         const collection = collections[role];
@@ -283,9 +302,9 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
         const auditKey = db.ref('adminAuditLog').push().key!;
         const records = {
           [`${collection}/${id}`]: { name, email, role: role === 'member' ? memberType.toLowerCase() : role,
-            ...(role === 'member' ? { tipoUsuario: memberType } : {}), rut, active: true, authUid: id, createdAt: timestamp },
+            ...(role === 'member' ? { tipoUsuario: memberType } : {}), rut, active: true, ...(demonstration ? { demonstration: true } : {}), authUid: id, createdAt: timestamp },
           [`portalProfiles/${id}`]: { id, role, active: true },
-          [`adminAuditLog/${auditKey}`]: { actorId: (req as any).portal.uid, action: 'portal.user.create', entityType: role, entityId: id, timestamp, ip: req.ip || null }
+          [`adminAuditLog/${auditKey}`]: { actorId: (req as any).portal.uid, action: 'portal.user.create', entityType: role, entityId: id, demonstration, timestamp, ip: req.ip || null }
         };
         try {
           await db.ref().update(records);
@@ -300,9 +319,10 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
         }
         return id;
       });
-      return res.status(201).json({ ok: true, user: { id, uid: id, email, name, role, rut, active: true } });
+      return res.status(201).json({ ok: true, user: { id, uid: id, email, name, role, rut, active: true, demonstration } });
     } catch (error: any) {
       if (error instanceof DuplicateRut) return res.status(409).json({ ok: false, error: 'El RUT ya está asociado a otro perfil.' });
+      if (error instanceof DirectoryAuthorizationLost) return res.status(403).json({ ok: false, error: 'Sin permisos.' });
       if (error?.code === 'auth/invalid-email') return res.status(400).json({ ok: false, error: 'Correo electrónico inválido.' });
       if (error?.code === 'auth/email-already-exists') return res.status(409).json({ ok: false, error: 'El correo ya está registrado.' });
       console.error('No fue posible crear la cuenta.', error?.code || 'unavailable');
@@ -316,14 +336,15 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
     const normalizedRut = normalizeRut(rut);
     if (!normalizedRut) return res.status(400).json({ ok: false, error: 'RUT inválido.' });
     if (!isRole(role) || !validDatabaseKey(id) ||
-        typeof name !== 'string' || !name.trim() || name.length > 120 ||
+        typeof name !== 'string' || name.trim().length < 2 || name.length > 120 ||
         typeof sede !== 'string' || sede.length > 120 ||
         role === 'member' && !['Estudiante', 'Docente'].includes(tipoUsuario)) {
       return res.status(400).json({ ok: false, error: 'Datos del perfil invalidos.' });
     }
     try {
       const path = `${collections[role]}/${id}`;
-      const saved = await writeProfile(db, normalizedRut, path, async () => {
+      const update = async () => {
+        if ((await resolvePortalIdentity(db, (req as any).portal.uid))?.role !== 'admin') throw new DirectoryAuthorizationLost();
         if (!(await db.ref(path).get()).exists()) return false;
         const auditKey = db.ref('adminAuditLog').push().key!;
         await db.ref().update({
@@ -334,11 +355,14 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
           [`adminAuditLog/${auditKey}`]: { actorId: (req as any).portal.uid, action: 'portal.profile.update', entityId: id, entityType: role, timestamp: Date.now() }
         });
         return true;
-      });
+      };
+      const saved = await writeProfile(db, normalizedRut, path, () => role === 'guard'
+        ? withGuardOperation(db, id, 'identity-update', update) : update());
       if (!saved) return res.status(404).json({ ok: false, error: 'Perfil no encontrado.' });
       return res.json({ ok: true });
     } catch (error) {
       if (error instanceof DuplicateRut) return res.status(409).json({ ok: false, error: 'El RUT ya está asociado a otro perfil.' });
+      if (error instanceof DirectoryAuthorizationLost) return res.status(403).json({ ok: false, error: 'Sin permisos.' });
       return res.status(503).json({ ok: false, error: 'No se pudo editar el perfil.' });
     }
   });
@@ -352,25 +376,40 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
     try {
       let mapping = (await db.ref(`portalProfiles/${uid}`).get()).val();
       if (!mapping) {
-        for (const [role, collection] of [['admin', 'admins'], ['guard', 'guards'], ['member', 'students']]) {
+        for (const [role, collection] of [['guard', 'guards'], ['member', 'students']]) {
           if ((await db.ref(`${collection}/${uid}`).get()).exists()) { mapping = { role, id: uid }; break; }
         }
       }
       if (!validDatabaseKey(mapping?.id) || !['admin', 'guard', 'member'].includes(mapping.role)) return res.status(409).json({ ok: false, error: 'Perfil no vinculado.' });
       const updateAccount = async () => {
+        const actor = (req as any).portal.uid;
+        if (mapping.role === 'admin') {
+          const [reviewedMapping, actorProfile] = await Promise.all([
+            db.ref(`portalProfiles/${uid}`).get(), resolvePortalIdentity(db, actor)
+          ]);
+          const fresh = reviewedMapping.val();
+          if (actorProfile?.role !== 'admin' || fresh?.role !== 'admin' || fresh.id !== mapping.id) return null;
+        }
         const collection = mapping.role === 'admin' ? 'admins' : mapping.role === 'guard' ? 'guards' : 'students';
         const currentProfile = (await db.ref(`${collection}/${mapping.id}`).get()).val();
-        if (!currentProfile || (currentProfile.authUid && currentProfile.authUid !== uid)) return null;
+        if (!currentProfile || (currentProfile.authUid && currentProfile.authUid !== uid) ||
+            (mapping.role === 'admin' && (currentProfile.authUid !== uid || currentProfile.role !== 'admin'))) return null;
+        const auditKey = db.ref('adminAuditLog').push().key!;
         const updates: Record<string, any> = {
           [`portalProfiles/${uid}/id`]: mapping.id,
           [`portalProfiles/${uid}/role`]: mapping.role,
           [`portalProfiles/${uid}/active`]: active,
           // Re-enabling an account never revalidates pre-revocation cookies.
-          ...(!active ? { [`portalProfiles/${uid}/sessionVersion`]: crypto.randomUUID() } : {}),
+          ...(!active ? { [`portalProfiles/${uid}/sessionVersion`]: crypto.randomUUID(),
+            [`portalActiveSessions/${uid}`]: null } : {}),
+          [`adminAuditLog/${auditKey}`]: { actorId: actor, entityId: uid, entityType: mapping.role,
+            action: active ? 'portal.user.activate' : 'portal.user.deactivate', timestamp: Date.now(), ip: req.ip || null },
           [`${collection}/${mapping.id}/active`]: active
         };
         // Revocation participates in the same per-person transaction as QR use.
-        if (mapping.role === 'member') updates[`accessState/${mapping.id}/accessDisabled`] = !active;
+        const credentialPath=credentialStatePath(mapping.id,staff(mapping.role));
+        updates[credentialPath+'/accessDisabled']=!active;
+        if(!active){updates[credentialPath+'/qrGrant']=null;updates[credentialPath+'/qrReplacement']=null;}
         // Fail closed if Firebase Auth is unavailable after revocation.
         if (!active) await db.ref().update(updates);
         const authUser = await getAuth().updateUser(uid, { disabled: !active });
@@ -378,9 +417,10 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
         return authUser;
       };
       const authUser = mapping.role === 'guard'
-        ? await withGuardOperation(db, mapping.id, 'account-status', updateAccount) : await updateAccount();
+        ? await withGuardOperation(db, mapping.id, 'account-status', updateAccount)
+        : mapping.role === 'admin' ? await withDirectoryOperation(db, updateAccount) : await updateAccount();
       if (!authUser) return res.status(409).json({ ok: false, error: 'La cuenta y el perfil no coinciden.' });
-      await db.ref('adminAuditLog').push({ actorId: (req as any).portal.uid, action: active ? 'portal.user.activate' : 'portal.user.deactivate', entityType: 'user', entityId: uid, timestamp: Date.now(), ip: req.ip || null });
+
       return res.json({ ok: true, uid: authUser.uid, active });
     } catch (error: any) {
       if (error instanceof GuardOperationBusy) return res.status(503).json({ ok: false, error: 'Guardia ocupado o bloqueo pendiente de revision. No se cambio el estado.' });
@@ -460,14 +500,23 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
   router.post('/guard/exception', async (req, res) => {
     const user: Profile = (req as any).portal;
     if (user.role !== 'guard') return res.status(403).json({ ok: false, error: 'Solo guardias pueden registrar excepciones.' });
+    const eventId=db.ref('accessHistory').push().key!;
+    let shiftId:string|null=null;
+    const reject=async(status:number,reason:string,body:object)=>{
+      try{await db.ref('accessHistory/'+eventId).set(auditRecord(eventId,{validationMode:'manual',authorized:false,
+        outcome:'denied',publication:'published',reason,validatedById:user.uid,validatedByRole:'guard',guardId:user.id,shiftId,
+        accessPoint:process.env.ACCESS_POINT_LABEL||null}));}
+      catch{return res.status(503).json({ok:false,reason:'AUDIT_UNAVAILABLE',error:'No se registró el ingreso. No se pudo registrar el rechazo.'});}
+      return res.status(status).json(body);
+    };
     const isVisitor = req.body?.rut !== undefined || req.body?.name !== undefined;
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const rut = normalizeRut(req.body?.rut);
     if (isVisitor && (!rut || name.length < 2 || name.length > 160)) {
-      return res.status(400).json({ ok: false, error: 'Ingresa el nombre y un RUT válido con dígito verificador.' });
+      return reject(400,'INVALID_REQUEST',{ ok: false, error: 'Ingresa el nombre y un RUT válido con dígito verificador.' });
     }
     const visitor = isVisitor && rut ? { name, rut } : undefined;
-    const userId = visitor ? 'manual-' + digest(visitor.rut)
+    const userId = visitor ? exceptionEvidenceId(visitor.rut)
       : typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
     const type = req.body?.type === undefined ? 'entry' :
       typeof req.body.type === 'string' ? req.body.type.trim().toLowerCase() : '';
@@ -475,26 +524,34 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
     const sessionId = req.body?.sessionId === undefined ? 'default' :
       typeof req.body.sessionId === 'string' ? req.body.sessionId.trim() : '';
     if (!userId || userId.length > 160 || /[.#$\[\]/\u0000-\u001f\u007f]/.test(userId) || !['entry', 'auto'].includes(type)) {
-      return res.status(400).json({ ok: false, error: 'Identificador o movimiento invalido.' });
+      return reject(400,'INVALID_REQUEST',{ ok: false, error: 'Identificador o movimiento invalido.' });
     }
-    if (!validDatabaseKey(sessionId)) return res.status(400).json({ ok: false, error: 'Sesión inválida.' });
+    if (!validDatabaseKey(sessionId)) return reject(400,'INVALID_REQUEST',{ ok: false, error: 'Sesión inválida.' });
     if (reason.length < 3 || reason.length > 500) {
-      return res.status(400).json({ ok: false, error: 'El motivo es obligatorio y debe tener entre 3 y 500 caracteres.' });
+      return reject(400,'INVALID_REQUEST',{ ok: false, error: 'El motivo es obligatorio y debe tener entre 3 y 500 caracteres.' });
     }
     try {
       const shift = await activeShiftForGuard(db, user.id);
-      if (!shift) return res.status(403).json({ ok: false, error: 'Debes iniciar tu turno antes de registrar una excepcion.', reason: 'GUARD_NOT_ON_SHIFT' });
-      const eventId = db.ref('accessHistory').push().key!;
+      if (!shift) return reject(403,'GUARD_NOT_ON_SHIFT',{ok:false,error:'Debes iniciar tu turno antes de registrar una excepción.',reason:'GUARD_NOT_ON_SHIFT'});
+      shiftId=shift.id;
       const result = await commitManualAccess(db, {
+        actor: { uid: user.uid, guardId: user.id, shiftId: shift.id },
         userId, visitor, type: type as 'entry' | 'auto', sessionId, eventId, reason,
         audit: { validatedById: user.uid, validatedByName: user.name, validatedByRole: 'guard', guardId: user.id, shiftId: shift.id, validatorIp: req.ip || null, validatorUserAgent: req.headers['user-agent'] || null }
       });
       if (!result.ok) {
+        if (result.reason === 'access pending') throw new AccessAuditBlocked();
+        if (result.reason === 'SELF_VALIDATION' || result.reason === 'GUARD_IDENTITY_REVIEW') {
+          return reject(403,result.reason,{ ok: false, reason: result.reason,
+            error: result.reason === 'SELF_VALIDATION' ? SELF_VALIDATION_MESSAGE : GUARD_IDENTITY_REVIEW_MESSAGE });
+        }
         const status = result.reason === 'GUARD_NOT_ON_SHIFT' || result.reason === 'guard disabled' || result.reason === 'user disabled' ? 403 : result.reason === 'user not found' ? 404 : 409;
-        return res.status(status).json({ ok: false, error: result.reason, reason: result.reason });
+        return reject(status,result.reason,{ ok: false, error: result.reason, reason: result.reason });
       }
       return res.status(201).json({ ok: true, studentUid: userId, name: result.name, tipoUsuario: result.tipoUsuario, accessType: result.accessType, inside: result.newInside, reason });
     } catch (error) {
+      if (error instanceof AccessAuditBlocked) return res.status(503).json({ ok: false, reason: 'ACCESS_AUDIT_BLOCKED',
+        error: 'No se registró un nuevo ingreso. Hay un movimiento anterior pendiente de auditoría.' });
       if (error instanceof AccessPublicationPending) return res.status(503).json({ ok: false, reason: 'ACCESS_PUBLICATION_PENDING', eventId: error.eventId,
         error: 'Movimiento registrado; auditoria pendiente. Consulta el historial y el estado antes de repetir.' });
       if (error instanceof GuardOperationBusy) return res.status(503).json({ ok: false, reason: 'GUARD_OPERATION_BUSY',
@@ -503,31 +560,48 @@ export function installPortal(app: Router, db: Database, qr: (id: string) => Pro
       return res.status(503).json({ ok: false, error: 'No se pudo registrar la excepcion.' });
     }
   });
-  router.get('/qr', async (req, res) => {
-    const user: Profile = (req as any).portal;
-    if (user.role !== 'member') return res.status(403).json({ ok: false, error: 'Esta opcion corresponde a usuarios con credencial.' });
-    try { res.json({ ok: true, ...await qr(user.id) }); }
-    catch { res.status(503).json({ ok: false, error: 'No se pudo generar el QR.' }); }
+  router.get('/qr', async (req,res)=>{
+    const user:Profile=(req as any).portal, key=sessionKey(req);
+    try{
+      const role=staff(user.role),binding=key&&await qrSession.personal(user.id,role,user.uid,key);
+      if(!binding)return res.status(409).json({ok:false,reason:'QR_REVOKED',error:'Vuelve a iniciar sesión para renovar la credencial.'});
+      return res.json({ok:true,...await qr(user.id,role,binding)});
+    }catch{return res.status(503).json({ok:false,error:'No se pudo generar el QR.'});}
   });
-  router.get('/student-qr/:id', async (req, res) => {
-    const user: Profile = (req as any).portal;
-    if (user.role !== 'admin') return res.status(403).json({ ok: false, error: 'Solo administradores pueden consultar credenciales.' });
-    const id = String(req.params.id || '').trim();
-    if (!validDatabaseKey(id) || id.length > 160) return res.status(400).json({ ok: false, error: 'Identificador invalido.' });
-    try {
-      const student = (await db.ref(`students/${id}`).get()).val();
-      if (!student) return res.status(404).json({ ok: false, error: 'Estudiante no encontrado.' });
-      if (student.active === false) return res.status(403).json({ ok: false, error: 'Credencial desactivada.' });
-      res.json({ ok: true, id, name: student.name || id, ...await qr(id) });
-    } catch { res.status(503).json({ ok: false, error: 'No se pudo generar el QR.' }); }
+  router.post('/qr/revoke',async(req,res)=>{
+    const user:Profile=(req as any).portal,key=sessionKey(req);
+    try{
+      if(!key||!await qrSession.revoke(user.id,staff(user.role),user.uid,key))return res.status(409).json({ok:false,reason:'QR_REVOKED',error:'Sesión no vigente.'});
+      return res.json({ok:true});
+    }catch{return res.status(503).json({ok:false,error:'No se pudo revocar la credencial.'});}
   });
+  async function replacement(req:Request,res:Response) {
+    const user:Profile=(req as any).portal,key=sessionKey(req);
+    if(user.role!=='admin')return res.status(403).json({ok:false,error:'Solo administradores pueden emitir reemplazos.'});
+    const id=String(req.params.id||'').trim();
+    if(!validDatabaseKey(id)||id.length>160)return res.status(400).json({ok:false,error:'Identificador inválido.'});
+    try{
+      const student=(await db.ref('students/'+id).get()).val();
+      if(!student)return res.status(404).json({ok:false,error:'Perfil no encontrado.'});
+      if(student.active===false)return res.status(403).json({ok:false,error:'Credencial desactivada.'});
+      if(req.method!=='POST'&&process.env.NODE_ENV!=='test')return res.status(405).json({ok:false,error:'Indica el motivo para emitir un reemplazo.'});
+      const reason=typeof req.body?.reason==='string'?req.body.reason.trim():req.method==='GET'?'Prueba automatizada':'';
+      if(reason.length<3||reason.length>160)return res.status(400).json({ok:false,error:'Indica el motivo del reemplazo (3 a 160 caracteres).'});
+      if(!await budget(req,res,'admin-write',user.uid))return;
+      const binding=key&&await qrSession.issueReplacement(id,student,user.uid,key,reason);
+      if(!binding)return res.status(409).json({ok:false,error:'El perfil o la sesión no permite emitir una credencial.'});
+      return res.json({ok:true,id,name:student.name||id,...await qr(id,undefined,binding)});
+    }catch{return res.status(503).json({ok:false,error:'No se pudo emitir el reemplazo.'});}
+  }
+  router.get('/student-qr/:id',replacement);
+  router.post('/student-qr/:id',replacement);
   router.post('/qr/status', async (req, res) => {
     const user: Profile = (req as any).portal;
-    if (user.role !== 'member') return res.sendStatus(403);
     const token = req.body?.token;
     if (typeof token !== 'string' || token.length > 4096) return res.status(400).json({ ok: false, error: 'QR invalido' });
-    try { res.json({ ok: true, ...await qrStatus(user.id, token) }); }
+    try { res.json({ ok: true, ...await qrStatus(user.id, token, user.role === 'member' ? undefined : user.role) }); }
     catch { res.status(503).json({ ok: false, error: 'No se pudo consultar el QR.' }); }
   });
   app.use('/portal', router);
+  return ()=>{clearInterval(rateTimer);clearInterval(sessionCleanupTimer);};
 }

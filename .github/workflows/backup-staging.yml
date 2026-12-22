@@ -60,14 +60,7 @@ jobs:
       - name: Run encrypted redacted backup
         timeout-minutes: 5
         working-directory: backend
-        run: node scripts/backup-rtdb.mjs --encrypt=true --output=./backups --file="rtdb-${GITHUB_RUN_ID}.json"
-      - name: Upload encrypted backup
-        uses: actions/upload-artifact@v4
-        with:
-          name: staging-rtdb-backup-${{ github.run_id }}
-          path: backend/backups/rtdb-${{ github.run_id }}.json
-          if-no-files-found: error
-          retention-days: 30
+        run: node scripts/backup-rtdb.mjs --project=control-seguridad-staging --encrypt=true --output=./backups --file="rtdb-${GITHUB_RUN_ID}.json"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -80,12 +73,14 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT: ""
           GCLOUD_PROJECT: demo-backup-restore
           NODE_ENV: test
-        run: firebase emulators:exec --only database --project demo-backup-restore "node scripts/verify-backup-restore.mjs ./backups/rtdb-${GITHUB_RUN_ID}.json"
-      - name: Apply scheduled retention after verified recovery
-        if: github.event_name == 'schedule'
-        timeout-minutes: 5
-        working-directory: backend
-        run: node scripts/retention-rtdb.mjs --retention-days=90 --apply=true
+        run: firebase emulators:exec --only database,auth --project demo-backup-restore "node scripts/verify-backup-restore.mjs ./backups/rtdb-${GITHUB_RUN_ID}.json control-seguridad-staging"
+      - name: Upload verified encrypted backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-rtdb-backup-${{ github.run_id }}
+          path: backend/backups/rtdb-${{ github.run_id }}.json
+          if-no-files-found: error
+          retention-days: 30
 
   alert:
     permissions:
@@ -103,5 +98,5 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               title: `Backup staging fallido: ${context.runId}`,
-              body: `Falló la comprobación del respaldo de staging. Revisar la ejecucion ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}.`
+              body: `Fallï¿½ la comprobaciï¿½n del respaldo de staging. Revisar la ejecucion ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}.`
             });

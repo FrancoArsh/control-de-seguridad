@@ -1,19 +1,48 @@
 import type { Database } from 'firebase-admin/database';
 import { withGuardOperation } from './guard-operation';
 
+function validKey(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && Buffer.byteLength(value, 'utf8') <= 768 &&
+    !/[.#$\[\]/\u0000-\u001f\u007f]/.test(value);
+}
+function openFor(shift: any, guardId: string) {
+  return shift && shift.guardId === guardId && shift.active !== false && !shift.endTimestamp;
+}
+
 // Only the database key identifies a shift, including migrated rows with stale IDs.
 export async function activeShiftForGuard(db: Database, guardId: string) {
+  if (!validKey(guardId)) return null;
+  const key = (await db.ref('activeGuardShifts/'+guardId).get()).val();
+  if (validKey(key)) {
+    const shift = (await db.ref('guardShifts/'+key).get()).val();
+    if (openFor(shift,guardId)) return { ...shift, id:key };
+  }
+  // Existing data and closed/missing pointer targets still use the indexed
+  // fallback. Reads never repair the pointer (they may race a new shift).
   const snapshot = await db.ref('guardShifts').orderByChild('guardId').equalTo(guardId).get();
   let latest: { id: string; startTimestamp: number } | null = null;
   for (const [id, shift] of Object.entries(snapshot.val() || {}) as [string, any][]) {
-    if (!shift || shift.guardId !== guardId || shift.active === false || shift.endTimestamp) continue;
+    if (!openFor(shift,guardId)) continue;
     if (!latest || Number(shift.startTimestamp || 0) > Number(latest.startTimestamp || 0)) latest = { ...shift, id };
   }
   return latest;
 }
 
 export async function endShift(db: Database, guardId: string, shiftId: string, actor: string, notes?: string) {
-  return withGuardOperation(db, guardId, 'end-shift', () => endShiftLocked(db, guardId, shiftId, actor, notes));
+  return withGuardOperation(db, guardId, 'end-shift', async () => {
+    const ended = await endShiftLocked(db, guardId, shiftId, actor, notes);
+    if (ended) {
+      // The authoritative closing transaction already succeeded. A stale
+      // pointer is harmless and is replaced on the next shift start.
+      try {
+        const pointer = db.ref('activeGuardShifts/'+guardId);
+        if ((await pointer.get()).val() === shiftId) {
+          await pointer.transaction(current => current === shiftId ? null : undefined, undefined, false);
+        }
+      } catch { /* fallback always rechecks authoritative state */ }
+    }
+    return ended;
+  });
 }
 
 async function endShiftLocked(db: Database, guardId: string, shiftId: string, actor: string, notes?: string) {
@@ -47,6 +76,6 @@ async function startShiftLocked(db: Database, guardId: string, actor: string, no
   if (await activeShiftForGuard(db, guardId)) return null;
   const ref = db.ref('guardShifts').push();
   const shift = { guardId, createdBy: actor, startTimestamp: Date.now(), active: true, notes: notes.slice(0, 500) };
-  await ref.set(shift);
+  await db.ref().update({ [`guardShifts/${ref.key}`]: shift, [`activeGuardShifts/${guardId}`]: ref.key });
   return { id: ref.key!, ...shift };
 }
