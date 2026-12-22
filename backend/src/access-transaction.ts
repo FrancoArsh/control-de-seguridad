@@ -12,11 +12,27 @@ export async function retryAccessTransaction<T>(ref: Reference, work: () => Prom
   for (let i = 0; ; i++) {
     try { return await work(); }
     catch (e) {
-      if (i >= 2 || !(e instanceof Error) || e.message !== 'maxretry') throw e;
+      if (!(e instanceof Error) || e.message !== 'maxretry') throw e;
+      if (i >= 2) throw Object.assign(new Error('maxretry'), { cause: e });
       await new Promise(resolve => setTimeout(resolve, 20 * (i + 1)));
       await ref.get();
     }
   }
+}
+
+// An explicit SDK maxretry means the CAS did not commit. Recover the business
+// rejection from the latest visible state; never infer an authorization.
+export async function readAccessContention(ref: Reference, cause: unknown, subject: Root | undefined,
+    cooldownMs: number, nonce?: string) {
+  if (!(cause instanceof Error) || cause.message !== 'maxretry') throw cause;
+  const snapshot = await ref.get();
+  const state = snapshot.val() || {};
+  const reason = nonce && state._usedQrNonces?.[nonce] ? 'qr already used'
+    : state._pendingAccess ? 'access pending'
+    : state.accessDisabled === true || subject?.active === false ? 'user disabled'
+    : Date.now() - lastEntryAt(state, subject) < cooldownMs ? 'cooldown active'
+    : 'access state conflict';
+  return { snapshot, reason };
 }
 
 export function lastEntryAt(state: Root, student?: Root): number {
@@ -180,7 +196,11 @@ async function commitPersonAccess(db: Database, command: AccessCommand): Promise
         return { ...next.value.accessState[command.userId], _usedQrNonces: { ...nonces, [command.nonce]: nonce },
           _pendingAccess: { status: 'pending', eventId: command.eventId, event: next.value.accessHistory[command.eventId],
             nonceKey: command.nonce, nonce, attendance: next.value.attendance[command.sessionId][command.userId][command.eventId] } };
-      }, undefined, false));
+      }, undefined, false)).catch(async cause => {
+        const { snapshot, reason } = await readAccessContention(ref, cause, student.val(), command.cooldownMs, command.nonce);
+        decision = { ok: false, reason };
+        return { committed: false, snapshot };
+      });
       if (result.committed) {
         try { await publishAccessAt(db, identity, result.snapshot.val()._pendingAccess); }
         catch { throw new AccessPublicationPending(command.eventId); }

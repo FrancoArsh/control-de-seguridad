@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyDynamicAccess } from '../../dist/access-transaction.js';
+import { applyDynamicAccess, readAccessContention } from '../../dist/access-transaction.js';
 
 const initial = () => ({ students: { person: { name: 'Synthetic', active: true } }, guards: { guard: { active: true } }, guardShifts: { shift: { guardId: 'guard', active: true } } });
 const command = { userId: 'person', type: 'entry', sessionId: 'default', eventId: 'event', cooldownMs: 1000, nonce: 'nonce', issuedAt: 1000, expiresAt: 10000, audit: { guardId: 'guard', shiftId: 'shift', validatedById: 'guard' } };
@@ -59,4 +59,15 @@ test('el ingreso manual bloquea solo durante la ventana, sin consumir el QR', ()
   assert.equal(applyDynamicAccess(root, command, 2999).result.reason, 'cooldown active');
   assert.deepEqual(root, before);
   assert.equal(applyDynamicAccess(root, command, 3000).result.ok, true);
+});
+
+test('maxretry is a closed rejection and preserves known duplicate/pending/disabled reasons', async () => {
+  const cause = new Error('maxretry'), now = Date.now();
+  const read = (state, nonce) => readAccessContention({get:async()=>({val:()=>state})}, cause, {}, 15000, nonce);
+  assert.equal((await read({_usedQrNonces:{used:true}},'used')).reason,'qr already used');
+  assert.equal((await read({_pendingAccess:{eventId:'peer'}})).reason,'access pending');
+  assert.equal((await read({accessDisabled:true})).reason,'user disabled');
+  assert.equal((await read({lastManualTimestamp:now})).reason,'cooldown active');
+  assert.equal((await read({})).reason,'access state conflict');
+  await assert.rejects(readAccessContention({get:async()=>{throw Error('must not read')}},new Error('unavailable'),{},15000),/unavailable/);
 });

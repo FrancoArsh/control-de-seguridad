@@ -2,7 +2,7 @@ import { auditRecord } from './security-audit';
 import { accessIdentity, collections, normalizeRut, rutVariants, type AccountRole } from './registry';
 import type { Database } from 'firebase-admin/database';
 import { withGuardOperation } from './guard-operation';
-import { ACCESS_COOLDOWN_MS, publishAccessAt, recoverAccessAt, retryAccessTransaction, AccessPublicationPending, lastEntryAt, validDatabaseKey, auditIdentityRejection } from './access-transaction';
+import { ACCESS_COOLDOWN_MS, publishAccessAt, recoverAccessAt, retryAccessTransaction, readAccessContention, AccessPublicationPending, lastEntryAt, validDatabaseKey, auditIdentityRejection } from './access-transaction';
 
 export type ManualAccessCommand = {
   actor: Readonly<{ uid: string; guardId: string; shiftId: string }>;
@@ -154,7 +154,11 @@ export async function commitManualAccess(db: Database, command: ManualAccessComm
               attendance: { type: accessType, timestamp: event.timestamp, qrVersion: null, validationMode: 'manual', previousInside, newInside }
             }
           };
-        }, undefined, false));
+        }, undefined, false)).catch(async cause => {
+          const { snapshot, reason } = await readAccessContention(ref, cause, subject, ACCESS_COOLDOWN_MS);
+          decision = { ok: false, reason };
+          return { committed: false, snapshot };
+        });
         if (!result.committed) {
           if (!decision.ok && decision.reason === 'access pending') continue;
           return decision.ok ? { ok: false, reason: 'access state conflict' } : decision;

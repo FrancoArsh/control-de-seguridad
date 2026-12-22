@@ -29,6 +29,7 @@ export function scanRejectionMessage(reason) {
     case 'cooldown active':
     case 'COOLDOWN_ACTIVE': return 'Hay un ingreso reciente. Revisa el último registro.';
     case 'ambiguous registry': return 'Hay varios perfiles para este RUT. Solicita la revisión del padrón a administración.';
+    case 'access state conflict': return 'No se autorizó el ingreso. Revisa el historial antes de volver a intentarlo.';
     case 'registry changed': return 'El padrón cambió durante el registro. Revisa el RUT y vuelve a intentarlo.';
     case 'user disabled': return 'La credencial está desactivada. Deriva la consulta a administración.';
     case 'guard disabled': return 'Tu cuenta de guardia está desactivada. Contacta a administración.';
