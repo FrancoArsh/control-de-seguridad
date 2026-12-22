@@ -77,13 +77,35 @@ async function countWindow(db: Database, window: Window, now: number) {
 export async function readGuardReport(db: Database, query: Record<string, any>) {
   const options = parseHistoryQuery({ ...query, limit: query.limit ?? '5' });
   if (options.limit > 10) throw new HistoryInputError('Maximo 10 turnos por pagina.');
-  let request = db.ref('guardShifts').orderByChild('startTimestamp').startAt(options.from);
-  request = options.cursor ? request.endAt(options.cursor.timestamp, options.cursor.key) : request.endAt(options.to);
-  const [snapshot, guardsSnapshot] = await Promise.all([request.limitToLast(options.limit+2).get(), db.ref('guards').get()]);
-  const guards: Record<string,any> = guardsSnapshot.val() || {};
-  const shifts: any[] = [];
-  snapshot.forEach(child => { shifts.push({ ...child.val(), id: child.key }); });
-  const available = shifts.reverse().filter(shift => shift.id !== options.cursor?.key);
+  if (query.enabledOnly !== undefined && !['true', 'false'].includes(query.enabledOnly)) {
+    throw new HistoryInputError('Filtro de guardias no valido.');
+  }
+  const enabledOnly = query.enabledOnly === 'true';
+  const guards: Record<string,any> = (await db.ref('guards').get()).val() || {};
+  const available: any[] = [];
+  let boundary = options.cursor, lastScanned: { timestamp: number; key: string } | undefined;
+  let exhausted = false;
+  // Filter before pagination; archived shifts remain intact and accessible to the unfiltered report.
+  const batchSize = enabledOnly ? 100 : options.limit + 1;
+  for (let scanned = 0; scanned < 1000 && available.length <= options.limit && !exhausted;) {
+    let request = db.ref('guardShifts').orderByChild('startTimestamp').startAt(options.from);
+    request = boundary ? request.endAt(boundary.timestamp, boundary.key) : request.endAt(options.to);
+    const limit = Math.min(batchSize, 1000 - scanned);
+    const snapshot = await request.limitToLast(limit + (boundary ? 1 : 0)).get();
+    const rows: any[] = [];
+    snapshot.forEach(child => { rows.push({ ...child.val(), id: child.key }); });
+    const shifts = rows.reverse().filter(shift => shift.id !== boundary?.key).slice(0, limit);
+    exhausted = shifts.length < limit;
+    for (const shift of shifts) {
+      scanned++;
+      lastScanned = { timestamp: shift.startTimestamp, key: shift.id };
+      const guard = Object.prototype.hasOwnProperty.call(guards, shift.guardId) ? guards[shift.guardId] : null;
+      if (!enabledOnly || (guard && guard.active !== false)) available.push(shift);
+      if (available.length > options.limit) break;
+    }
+    boundary = lastScanned;
+    if (!shifts.length) break;
+  }
   const page = available.slice(0, options.limit);
   const generatedAt = Date.now();
   const counters = page.map((shift): Counter => {
@@ -100,6 +122,9 @@ export async function readGuardReport(db: Database, query: Record<string, any>) 
     approvedAccesses:approved,rejectedAccesses:rejected,totalAccesses:approved+rejected,countsComplete:complete,scanned
   }));
   const last = page[page.length-1];
-  return { data, guardCounts:summarizeGuards(guards),generatedAt,to:options.to,nextCursor:available.length>options.limit && last
-    ? Buffer.from(JSON.stringify({timestamp:last.startTimestamp,key:last.id})).toString('base64url'):null };
+  const next = available.length > options.limit && last
+    ? { timestamp: last.startTimestamp, key: last.id }
+    : !exhausted ? lastScanned : undefined;
+  return { data, guardCounts:summarizeGuards(guards),generatedAt,to:options.to,
+    nextCursor:next ? Buffer.from(JSON.stringify(next)).toString('base64url') : null };
 }

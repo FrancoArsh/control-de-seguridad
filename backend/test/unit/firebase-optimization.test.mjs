@@ -73,3 +73,18 @@ test('guard report shares overlapping reads without changing legacy attribution'
  assert.ok(m.s1.countsComplete&&m.s2.countsComplete);
  assert.deepEqual(db.reads,{guardShifts:1,guards:1,accessHistory:1});
 });
+
+test('enabled guard report hides archived and missing guards before pagination, preserving historical mode',async()=>{
+ const guards={g1:{active:true},g2:{active:true},archived:{active:false}};
+ const guardShifts={old:{guardId:'g1',startTimestamp:1,endTimestamp:2},newer:{guardId:'g2',startTimestamp:3,endTimestamp:4},gone:{guardId:'missing',startTimestamp:5,endTimestamp:6}};
+ for(let i=0;i<110;i++) guardShifts['archived'+i]={guardId:'archived',startTimestamp:10+i,endTimestamp:11+i};
+ const data={guards,guardShifts,accessHistory:{}};
+ const raw=await readGuardReport(mock(data),{limit:'1'});
+ assert.equal(raw.data[0].id,'archived');
+ const first=await readGuardReport(mock(data),{limit:'1',enabledOnly:'true'});
+ assert.deepEqual(first.data.map(v=>v.id),['g2']); assert.ok(first.nextCursor);
+ assert.deepEqual(first.guardCounts,{total:3,active:2,inactive:1});
+ const next=await readGuardReport(mock(data),{limit:'1',enabledOnly:'true',cursor:first.nextCursor});
+ assert.deepEqual(next.data.map(v=>v.id),['g1']); assert.equal(next.nextCursor,null);
+ assert.equal(Object.keys(data.guardShifts).length,113);
+});

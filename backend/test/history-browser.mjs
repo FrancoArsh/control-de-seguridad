@@ -42,11 +42,14 @@ try {
       if (url.pathname === '/portal/guards') return route.fulfill({ json: { data: [
         { id: 'guard-active', name: 'Guardia en turno', activeShift: { startTimestamp: 2000 } },
         { id: 'guard-older', name: refreshedRoster ? 'Guardia actualizado' : 'Guardia de turno antiguo', activeShift: { id: 'old', startTimestamp: 500 } },
-        { id: 'guard-idle', name: 'Guardia sin turno', activeShift: null },
+        { id: 'guard-idle', name: 'Guardia sin turno', activeShift: null, active: true },
+        { id: 'guard', name: 'Guardia con historial', activeShift: null, active: true },
+        { id: 'archive', name: 'Guardia Test archivado', activeShift: null, active: false },
       ] } });
-      if (url.pathname === '/portal/guard-report') { reportCalls++; return route.fulfill({ json: { guardCounts: { total: 11, active: 10, inactive: 1 }, data: [{ id: 'guard', name: url.searchParams.has('cursor') ? 'Segundo turno' : 'Primer turno', shiftId: 'shift', startTimestamp: 1000, approvedAccesses: 12, rejectedAccesses: 1, totalAccesses: 13, countsComplete: url.searchParams.has('cursor') }, ...(!url.searchParams.has('cursor') ? [
+      if (url.pathname === '/portal/guard-report') { assert.equal(url.searchParams.get('enabledOnly'), 'true'); reportCalls++; return route.fulfill({ json: { guardCounts: { total: 11, active: 10, inactive: 1 }, data: [{ id: 'guard', name: url.searchParams.has('cursor') ? 'Segundo turno' : 'Primer turno', shiftId: 'shift', startTimestamp: 1000, approvedAccesses: 12, rejectedAccesses: 1, totalAccesses: 13, countsComplete: url.searchParams.has('cursor') }, ...(!url.searchParams.has('cursor') ? [
         { id: 'guard-active', name: 'Guardia en turno', shiftId: 'active-shift', shiftActive: true, startTimestamp: 2000, approvedAccesses: 1, rejectedAccesses: 0, totalAccesses: 1 },
         { id: 'guard-idle', name: 'Guardia sin turno', shiftActive: false, approvedAccesses: 0, rejectedAccesses: 0, totalAccesses: 0 },
+        { id: 'archive', name: 'Guardia Test archivado', active: false, shiftId: 'archive-shift', shiftActive: false },
       ] : [])], nextCursor: url.searchParams.has('cursor') ? null : 'guard-cursor' } }); }
       if (url.pathname === '/portal/guard/shift/start') {
         shiftOpen = true;
@@ -166,10 +169,12 @@ try {
     await page.locator('#guard-active-rows').getByText('Guardia en turno').waitFor();
     await page.locator('#guard-idle-rows').getByText('Guardia sin turno').waitFor();
     assert.equal(await page.locator('#guard-rows').getByText('Guardia sin turno').count(), 0);
+    assert.equal(await page.locator('#guard-report-groups').getByText('Guardia Test archivado').count(), 0);
     assert.match(await page.locator('#guard-count').innerText(), /Conteo parcial/);
     await page.locator('#guard-next').click();
     await page.locator('#guard-rows').getByText('Segundo turno', { exact: false }).waitFor();
-    assert.ok(await page.locator('#guard-idle-group').isHidden());
+    await page.locator('#guard-idle-rows').getByText('Guardia sin turno').waitFor();
+    assert.equal(await page.locator('#guard-report-groups').getByText('Guardia Test archivado').count(), 0);
     await page.locator('#guard-active-rows').getByText('Guardia en turno').waitFor();
     await page.locator('#guard-active-rows').getByText('Guardia de turno antiguo').waitFor();
     assert.match(await page.locator('#guard-active-note').innerText(), /conteo no disponible/);

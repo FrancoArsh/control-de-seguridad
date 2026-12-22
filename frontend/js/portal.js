@@ -461,7 +461,7 @@ async function loadGuardReport(reset = false, target = guardPage) {
   if (target < 0) return;
   stopGuardRefresh();
   const controller = guardController = new AbortController();
-  const params = new URLSearchParams({ limit: '5', to: String(guardTo) });
+  const params = new URLSearchParams({ limit: '5', to: String(guardTo), enabledOnly: 'true' });
   if (guardCursors[target]) params.set('cursor', guardCursors[target]);
   $('guard-prev').disabled = $('guard-next').disabled = true;
   $('guard-count').textContent = 'Cargando turnos…';
@@ -498,7 +498,9 @@ async function loadGuardReport(reset = false, target = guardPage) {
   }
 }
 function renderGuards(roster, activeOnly = false) {
-  const rows = guards.map(v => v.countsComplete === false ? { ...v, approvedAccesses: `≥ ${v.approvedAccesses}`, rejectedAccesses: `≥ ${v.rejectedAccesses}`, totalAccesses: `≥ ${v.totalAccesses} (parcial)` } : v);
+  const enabledRoster = roster === null ? null : roster.filter(guard => guard.active !== false);
+  const enabledIds = enabledRoster && new Set(enabledRoster.map(guard => guard.id));
+  const rows = guards.filter(v => v.active !== false && (!enabledIds || enabledIds.has(v.id))).map(v => v.countsComplete === false ? { ...v, approvedAccesses: `≥ ${v.approvedAccesses}`, rejectedAccesses: `≥ ${v.rejectedAccesses}`, totalAccesses: `≥ ${v.totalAccesses} (parcial)` } : v);
   const renderRows = records => records.map(v => `<tr><td>${escape(v.name)}<small class="subvalue">${escape(v.id)}</small></td><td>${escape(v.email || 'Sin correo asociado')}</td><td>${v.shiftActive ? '<span class="badge">Activo</span>' : v.shiftId ? '<span class="badge bad">Finalizado</span>' : 'Sin turno'}</td><td>${escape(date(v.startTimestamp))}</td><td>${escape(date(v.endTimestamp))}</td><td>${escape(v.approvedAccesses)}</td><td>${escape(v.rejectedAccesses)}</td><td>${escape(v.totalAccesses)}</td></tr>`).join('');
   const buckets = { active: [], finished: [], idle: [] };
   for (const row of rows) {
@@ -509,7 +511,7 @@ function renderGuards(roster, activeOnly = false) {
     (guard.activeShift.id && row.shiftId
       ? guard.activeShift.id === row.shiftId
       : guard.activeShift.startTimestamp != null && guard.activeShift.startTimestamp === row.startTimestamp);
-  const active = roster === null ? buckets.active : roster.filter(guard => guard.activeShift).map(guard => {
+  const active = enabledRoster === null ? buckets.active : enabledRoster.filter(guard => guard.activeShift).map(guard => {
     const counts = buckets.active.find(row => isSameShift(guard, row));
     return {
       ...guard, shiftId: guard.activeShift.id, startTimestamp: guard.activeShift.startTimestamp,
@@ -523,11 +525,13 @@ function renderGuards(roster, activeOnly = false) {
   $('guard-active-rows').innerHTML = renderRows(active) ||
     (roster === null ? '' : empty('No hay turnos activos.'));
   $('guard-active-group').hidden = false;
-  if (activeOnly) return;
-  $('guard-rows').innerHTML = renderRows(buckets.finished) || empty('No hay turnos finalizados en esta página.');
-  $('guard-idle-rows').innerHTML = renderRows(buckets.idle);
-  $('guard-finished-group').hidden = false;
-  $('guard-idle-group').hidden = !buckets.idle.length;
+  const idle = enabledRoster === null ? buckets.idle : enabledRoster.filter(guard => !guard.activeShift).map(guard => ({
+    ...guard, shiftActive: false, shiftId: null, approvedAccesses: '-', rejectedAccesses: '-', totalAccesses: '-',
+  }));
+  $('guard-idle-rows').innerHTML = renderRows(idle);
+  $('guard-idle-group').hidden = !idle.length;
+  $('guard-rows').innerHTML = renderRows(buckets.finished) || empty('No hay turnos finalizados de guardias habilitados.');
+  if (!activeOnly) $('guard-finished-group').hidden = false;
 }
 function guardStats(counts) {
   return stat('Guardias registrados', counts?.total ?? 'No disponible')
