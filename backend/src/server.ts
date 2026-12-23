@@ -10,7 +10,7 @@ import dotenv from "dotenv";
 import fs from "fs";
 import path from "path";
 import cors from "cors";
-import * as QRCode from "qrcode";
+import { renderAccessQr } from "./qr-image";
 import crypto from "crypto";
 import jwt, { SignOptions, Secret } from "jsonwebtoken";
 import bcrypt from "bcrypt";
@@ -272,7 +272,7 @@ async function migrateExpiredTempPins() {
 async function genDynamicQrDataUrl(token: string | null) {
   if (!token) return null;
   try {
-    return await QRCode.toDataURL(token, { margin: 1, scale: 8 });
+    return await renderAccessQr(token);
   } catch (e) {
     console.warn("Dynamic QR gen failed", e);
     return null;

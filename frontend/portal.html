@@ -75,7 +75,7 @@
           <div><label for="history-registry">Padrón en la excepción</label><select id="history-registry"><option value="all">Todos los registros</option><option value="matched">En padrón</option><option value="unmatched">Sin coincidencia</option></select></div>
           <button type="button" id="history-reset">Limpiar filtros</button>
         </div><div class="report-actions" id="report-actions" hidden><button type="button" id="download-xlsx">Descargar Excel</button><button type="button" id="download-pdf">Descargar PDF</button><small>La exportación incluye solo la página consultada y respeta los filtros.</small></div><p id="history-count"></p><div class="table-scroll"><table><thead><tr><th>Fecha y hora</th><th>Persona</th><th>Sede</th><th>Tipo</th><th>Movimiento</th><th>Resultado</th><th>Motivo</th><th>Validó</th></tr></thead><tbody id="history-rows"></tbody></table></div></section>
-        <section id="qr-view" hidden><div class="credential"><h2>Mi credencial</h2><p id="credential-name"></p><img id="my-qr" alt="Mi código QR de acceso" width="240" height="240" hidden><div id="qr-countdown" class="qr-countdown" hidden>
+        <section id="qr-view" hidden><div class="credential"><h2>Mi credencial</h2><p id="credential-name"></p><img id="my-qr" alt="Mi código QR de acceso" width="400" height="400" hidden><div id="qr-countdown" class="qr-countdown" hidden>
           <p id="qr-expiry">Vence en <strong id="qr-seconds">0 s</strong></p>
           <progress id="qr-progress" max="100" value="0" aria-label="Vigencia restante del código QR"></progress>
         </div><p id="qr-live" class="qr-live" role="status"></p>

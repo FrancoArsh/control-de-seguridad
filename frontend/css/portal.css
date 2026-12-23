@@ -216,3 +216,8 @@ dialog::backdrop{background:rgba(23,26,31,.65)}
 #history-view .history-date-hour,#guards-view .history-date-hour{display:inline-block;background:#edf0f3;border-radius:5px;padding:4px 7px;font-size:12px;font-weight:500;color:#424b56;letter-spacing:.02em}
 #history-view .history-date-empty,#guards-view .history-date-empty{font-size:13px;color:var(--muted)}
 @media(max-width:650px){#history-view .history-item .history-date{margin-top:7px;gap:4px}#history-view .history-date-day,#guards-view .history-date-day{font-size:13px}#history-view .history-date-hour,#guards-view .history-date-hour{font-size:12px}}
+
+/* Scannable credentials: larger, square, high contrast and unfiltered. */
+.credential{max-width:490px;padding:clamp(12px,4vw,24px)}
+.credential #my-qr,#admin-qr-dialog #admin-qr-image{width:min(100%,400px);height:auto;aspect-ratio:1;max-width:100%;padding:0;border:0;border-radius:0;background:#fff;box-sizing:border-box;image-rendering:pixelated}
+#reader{max-width:740px}

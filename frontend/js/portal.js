@@ -15,7 +15,7 @@ function clearHistoryFilters() {
   $('history-registry').disabled = false;
 }
 let adminQrRequest = 0, adminQrTimer, creatingUser = false;
-document.body.insertAdjacentHTML('beforeend', '<dialog id="admin-qr-dialog" aria-labelledby="admin-qr-title"><h2 id="admin-qr-title">Credencial de acceso</h2><img id="admin-qr-image" width="240" height="240" alt="Código QR de acceso" hidden><p id="admin-qr-status" role="status"></p><button id="admin-qr-close" type="button">Cerrar</button></dialog>');
+document.body.insertAdjacentHTML('beforeend', '<dialog id="admin-qr-dialog" aria-labelledby="admin-qr-title"><h2 id="admin-qr-title">Credencial de acceso</h2><img id="admin-qr-image" width="400" height="400" alt="Código QR de acceso" hidden><p id="admin-qr-status" role="status"></p><button id="admin-qr-close" type="button">Cerrar</button></dialog>');
 function clearAdminQr() {
   adminQrRequest++; clearInterval(adminQrTimer);
   $('admin-qr-image').hidden = true; $('admin-qr-image').removeAttribute('src');
@@ -890,8 +890,11 @@ async function startCamera() {
       $('camera-capabilities').textContent = settings.width && settings.height ? 'Resolución activa: ' + settings.width + ' × ' + settings.height : 'Resolución decidida por el navegador.';
       try {
         const capabilities = track?.getCapabilities?.();
-        if (capabilities?.focusMode?.includes('continuous')) {
-          void track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+        const adjustments = [];
+        if (capabilities?.focusMode?.includes('continuous')) adjustments.push({ focusMode: 'continuous' });
+        if (capabilities?.exposureMode?.includes('continuous')) adjustments.push({ exposureMode: 'continuous' });
+        if (adjustments.length) {
+          void track.applyConstraints({ advanced: adjustments }).catch(() => {});
         }
       } catch { /* Some Safari/Firefox implementations omit track capabilities. */ }
       $('stop-camera').disabled = false; $('mark-presentation').disabled = false;

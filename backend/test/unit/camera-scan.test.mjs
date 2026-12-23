@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { scanQueue, HOLD_MS, cameraChoices, shouldTryFallback, squareRegion, observeDecoder } from '../../../frontend/js/camera-scan.mjs';
+import { scanQueue, HOLD_MS, cameraChoices, shouldTryFallback, squareRegion, sharperRegion, observeDecoder } from '../../../frontend/js/camera-scan.mjs';
 
 test('camera queues a different badge without delaying it and suppresses a held badge', () => {
   const q=scanQueue();
@@ -18,16 +18,18 @@ test('camera queues a different badge without delaying it and suppresses a held 
   q.reset();assert.equal(q.take(),null);
 });
 
-test('camera uses a supported vendor selector format and modest preferences, with fallback', () => {
+test('camera uses a supported vendor selector format and high-resolution preferences, with fallback', () => {
   const [named,preferred,loose]=cameraChoices('selected-external',true);
   assert.equal(named.input,'selected-external');
   assert.equal(named.constraints.deviceId.exact,'selected-external');
   assert.deepEqual(preferred.input,{facingMode:'environment'});
   assert.equal(preferred.constraints.facingMode.ideal,'environment');
+  assert.equal(preferred.constraints.width.ideal,1920);
+  assert.equal(preferred.constraints.height.ideal,1080);
   assert.deepEqual(loose,{input:{facingMode:'environment'}});
   assert.equal(shouldTryFallback('Unable to open: OverconstrainedError'),true);
   assert.equal(shouldTryFallback({name:'NotAllowedError'}),false);
-  assert.deepEqual(squareRegion(120,240),{width:100,height:100});
+  assert.deepEqual(squareRegion(120,240),{width:108,height:108});
 });
 
 test('decoder timings preserve behavior without recording QR contents', async () => {
@@ -38,4 +40,14 @@ test('decoder timings preserve behavior without recording QR contents', async ()
   assert.deepEqual(read(),{started:50,duration:7});
   assert.equal(read(),null);
   assert.equal(observeDecoder({})(),null);
+});
+
+test('high-resolution decode crop maps preview coordinates to real pixels and bounds CPU cost', () => {
+  const video = {videoWidth:1920,videoHeight:1080,clientWidth:320,clientHeight:180};
+  const r={x:80,y:10,width:160,height:160};
+  assert.deepEqual(sharperRegion(r,video,{width:160,height:160}),
+    {x:480,y:60,width:960,height:960,outWidth:960,outHeight:960});
+  assert.equal(sharperRegion(r,{...video,videoWidth:320,videoHeight:180},{width:160,height:160}),null);
+  assert.equal(sharperRegion(r,{...video,videoWidth:0},{width:160,height:160}),null);
+  assert.equal(sharperRegion({ ...r,x:500 },video,{width:160,height:160}),null);
 });
