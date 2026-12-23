@@ -14,12 +14,12 @@ import * as QRCode from "qrcode";
 import crypto from "crypto";
 import jwt, { SignOptions, Secret } from "jsonwebtoken";
 import bcrypt from "bcrypt";
-import { installPortal } from './portal';
+import { installPortal, guardPortalSessionCurrent } from './portal';
 import { resolvePortalIdentity } from './portal-roles';
 import { validateStaging, validateServerIsolation } from './environment';
 import { registryStatus, readHistoryPage, HistoryInputError } from './history';
 import { eventsForShift } from './guard-report';
-import { startShift, endShift, activeShiftForGuard } from './shifts';
+import { startShift, endShift, activeShiftForGuard, GuardSessionEnded } from './shifts';
 import { SELF_VALIDATION_MESSAGE } from './access-transaction';
 import { beginOperationDrain, waitForOperationDrain, GuardOperationBusy, withDirectoryOperation } from './guard-operation';
 import { ACCESS_COOLDOWN_MS, commitDynamicAccess, AccessAuditBlocked, AccessPublicationPending, recoverPendingAccess, validDatabaseKey, lastEntryAt, credentialStatePath, type StaffCredentialRole } from './access-transaction';
@@ -636,6 +636,7 @@ const stopPortal=installPortal(app, db, async (id, role, binding) => {
   const used = local.exists() || legacy.exists();
   return { renew: used };
 });
+
 
 app.get("/health", (_req, res) => {
   return res.json({
@@ -1266,10 +1267,12 @@ async function startShiftRoute(req: Request, res: Response) {
   try {
     const guardId = (req as any).guard?.id || String(req.body?.guardId || '');
     if (!await guardEnabled(guardId)) return res.status(403).json({ ok: false, error: 'Guardia no habilitado' });
-    const shift = await startShift(db, guardId, (req as any).admin?.uid || guardId, String(req.body?.notes || ''));
+    const portal = (req as any).portal;
+    const shift = await startShift(db, guardId, (req as any).admin?.uid || guardId, String(req.body?.notes || ''),
+      portal?.role === 'guard' ? () => guardPortalSessionCurrent(db, req, portal) : undefined);
     if (!shift) return res.status(409).json({ ok: false, error: 'already active' });
     return res.json({ ok: true, shiftId: shift.id, startTimestamp: shift.startTimestamp });
-  } catch { return res.status(503).json({ ok: false, error: 'No se pudo iniciar turno' }); }
+  } catch (error) { if (error instanceof GuardSessionEnded) return res.status(401).json({ok:false,error:'Inicia sesión para continuar.'}); return res.status(503).json({ ok: false, error: 'No se pudo iniciar turno' }); }
 }
 app.post('/guard/shift/start', requireGuard, startShiftRoute);
 app.post('/admin/guard/shift/start', requireFirebaseAdmin, startShiftRoute);

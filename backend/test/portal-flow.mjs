@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { unzipSync, strFromU8 } from 'fflate';
 
 process.env.RUN_PORTAL_BROWSER = '1';
 
@@ -77,7 +78,7 @@ export async function verifyExceptionJourney({ baseUrl, adminEmail, guardEmail, 
       await page.locator('#history-mode').selectOption('manual');
       await page.locator('#history-rows').getByText('En padrón · Docente').waitFor();
       await page.locator('#history-rows').getByText('Sin coincidencia en el padrón').waitFor();
-      await page.waitForFunction(() => !document.getElementById('download-csv').disabled);
+      await page.waitForFunction(() => !document.getElementById('download-xlsx').disabled);
       const rows = page.locator('#history-rows tr');
       assert.equal(await rows.count(), 2);
       assert.match(await rows.first().innerText(), /Consulta de admisión/);
@@ -97,18 +98,18 @@ export async function verifyExceptionJourney({ baseUrl, adminEmail, guardEmail, 
         await page.waitForFunction(() => document.querySelectorAll('#history-rows tr').length === 1);
         await rows.first().getByText(match, { exact: false }).waitFor();
       }
-      for (const ext of ['csv', 'pdf']) {
+      for (const ext of ['xlsx', 'pdf']) {
         const download = page.waitForEvent('download');
         await page.locator('#download-' + ext).click();
         const file = await download;
         assert.equal(await file.failure(), null);
         assert.ok(file.suggestedFilename().endsWith('.' + ext));
         const bytes = await readFile(await file.path());
-        if (ext === 'csv') {
-          const csv = bytes.toString('utf8');
-          assert.match(csv, /Visita de prueba/);
-          assert.match(csv, /Sin coincidencia en el padrón/);
-          assert.doesNotMatch(csv, /Docente de prueba|33333333-3|33\.333\.333-3/);
+        if (ext === 'xlsx') {
+          const sheet = strFromU8(unzipSync(bytes)['xl/worksheets/sheet1.xml']);
+          assert.match(sheet, /Visita de prueba/);
+          assert.match(sheet, /Sin coincidencia en el padrón/);
+          assert.doesNotMatch(sheet, /Docente de prueba|33333333-3|33\.333\.333-3/);
         } else assert.equal(bytes.subarray(0, 5).toString(), '%PDF-');
       }
     }
@@ -117,6 +118,7 @@ export async function verifyExceptionJourney({ baseUrl, adminEmail, guardEmail, 
     await member.locator('#my-qr').waitFor();
     assert.equal(await member.locator('#nav a').count(), 1);
     await admin.locator('#nav a[href="#users"]').click();
+    admin.once('dialog', dialog => dialog.accept('Reposición de prueba'));
     const issued = admin.waitForResponse(response => response.url().includes('/portal/student-qr/'));
     await admin.locator('#user-rows tr').filter({ hasText: 'Docente de prueba' }).locator('[data-qr-id]').click();
     const { token, id } = await (await issued).json();

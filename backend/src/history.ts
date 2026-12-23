@@ -49,7 +49,7 @@ export function parseHistoryQuery(query: Record<string, any>) {
   const search = searchable(scalar('search'));
   const rut = /^[\d.k -]+$/.test(search) ? search.replace(/[.\s-]/g, '') : '';
   return { limit, from, to, cursor, outcome, mode, registry, search, rut,
-    sede: searchable(scalar('sede')), role: searchable(scalar('role')) };
+    sede: searchable(scalar('sede')), role: searchable(scalar('role')), validator: searchable(scalar('validator')) };
 }
 
 export async function readHistoryPage(db: Database, user: Viewer, query: Record<string, any>,
@@ -71,6 +71,10 @@ export async function readHistoryPage(db: Database, user: Viewer, query: Record<
     if (!row || typeof row !== 'object' || (include && !include(row))) return false;
     if (user.role === 'member' && (['admin', 'guard'].includes(row.subjectRole) || String(row.studentUid || row.id || '') !== user.id)) return false;
     if (user.role === 'guard' && (row.guardId ? row.guardId !== user.id : row.validatedById !== user.uid)) return false;
+    if (filters.validator) {
+      const isGuard = row.validatedByRole === 'guard' || (!row.validatedByRole && Boolean(row.guardId));
+      if (!isGuard || !searchable(String(row.validatedByName || row.validatedById || '')).includes(filters.validator)) return false;
+    }
     if (filters.outcome !== 'all' && (row.authorized === true) !== (filters.outcome === 'yes')) return false;
     if (filters.mode === 'manual' && row.validationMode !== 'manual') return false;
     if (filters.mode === 'qr' && !['dynamic', 'static'].includes(row.validationMode)) return false;

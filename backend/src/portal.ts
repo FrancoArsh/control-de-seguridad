@@ -10,8 +10,8 @@ import { getAuth } from 'firebase-admin/auth';
 import type { Database } from 'firebase-admin/database';
 import crypto from 'crypto';
 import axios from 'axios';
-import PDFDocument from 'pdfkit';
-import { startShift, endShift, activeShiftForGuard } from './shifts';
+import { historyPdf, historyWorkbook } from './history-report';
+import { startShift, endShift, activeShiftForGuard, GuardSessionEnded } from './shifts';
 import { withDirectoryOperation, withGuardOperation, GuardOperationBusy } from './guard-operation';
 import { resolvePortalIdentity } from './portal-roles';
 import { readGuardReport } from './guard-report';
@@ -21,9 +21,9 @@ import { commitManualAccess } from './manual-access';
 import { SELF_VALIDATION_MESSAGE, GUARD_IDENTITY_REVIEW_MESSAGE } from './access-transaction';
 import { AccessAuditBlocked, AccessPublicationPending, validDatabaseKey, credentialStatePath, type StaffCredentialRole } from './access-transaction';
 
-type Profile = { uid: string; id: string; role: 'admin' | 'guard' | 'member'; name: string; demonstration?: boolean };
-function publicProfile({ uid, id, role, name, demonstration }: Profile): Profile {
-  return { uid, id, role, name, ...(demonstration ? { demonstration: true } : {}) };
+type Profile = { uid: string; id: string; role: 'admin' | 'guard' | 'member'; name: string; tipoUsuario?: 'Estudiante' | 'Docente'; demonstration?: boolean };
+function publicProfile({ uid, id, role, name, tipoUsuario, demonstration }: Profile): Profile {
+  return { uid, id, role, name, ...(tipoUsuario ? { tipoUsuario } : {}), ...(demonstration ? { demonstration: true } : {}) };
 }
 class DirectoryAuthorizationLost extends Error {}
 const cookieName = 'control_session';
@@ -42,6 +42,17 @@ function sessionKey(req: Request) {
   return raw && /^[a-f0-9]{64}$/.test(raw) ? digest(raw) : null;
 }
 
+// Recheck a guard's current session inside the shared operation lock.
+export async function guardPortalSessionCurrent(db: Database, req: Request, profile: Profile) {
+  const key = sessionKey(req);
+  if (!key || profile.role !== 'guard') return false;
+  const [sessionSnap, activeSnap] = await Promise.all([
+    db.ref('portalSessions/'+key).get(), db.ref('portalActiveSessions/'+profile.uid).get()
+  ]);
+  const session = sessionSnap.val();
+  return activeSnap.val() === key && session?.uid === profile.uid && session?.id === profile.id &&
+    session?.role === 'guard' && session.expiresAt > Date.now();
+}
 export function installPortal(app: Router, db: Database, qr: (id: string, role: StaffCredentialRole | undefined, binding: QrBinding) => Promise<any>, qrStatus: (id: string, token: string, role?: StaffCredentialRole) => Promise<{ renew: boolean }>) {
   const router = Router();
   const mfa=adminMfa(db);
@@ -207,15 +218,30 @@ export function installPortal(app: Router, db: Database, qr: (id: string, role: 
     if (req.headers['x-portal-request'] !== '1') return res.sendStatus(403);
     try {
       const key = sessionKey(req);
-      if(key){
-        const old=(await db.ref('portalSessions/'+key).get()).val();
-        if(validDatabaseKey(old?.id)&&isRole(old?.role))await qrSession.dropIfOwned(old.id,staff(old.role),key);
-        await db.ref('portalSessions/'+key).remove();
+      if (key) {
+        const revoke = async () => {
+          const old=(await db.ref('portalSessions/'+key).get()).val();
+          if(validDatabaseKey(old?.id)&&isRole(old?.role))await qrSession.dropIfOwned(old.id,staff(old.role),key);
+          await db.ref('portalSessions/'+key).remove();
+        };
+        const profile: Profile | undefined = (req as any).portal;
+        if (profile?.role === 'guard') {
+          const closed = await withGuardOperation(db, profile.id, 'guard-logout', async () => {
+            // An expired/replaced session may always be cleared; it cannot prevent security revocation.
+            if (await guardPortalSessionCurrent(db, req, profile) && await activeShiftForGuard(db, profile.id)) return false;
+            await revoke();
+            return true;
+          });
+          if (!closed) return res.status(409).json({ok:false,reason:'SHIFT_ACTIVE',
+            error:'Debes finalizar tu turno antes de cerrar sesión.'});
+        } else await revoke();
       }
       const name = sessionCookie(req);
       if (name) res.clearCookie(name, cookieOptions);
-      res.json({ ok: true });
-    } catch { res.status(503).json({ ok: false, error: 'No se pudo cerrar la sesion. Reintenta.' }); }
+      return res.json({ ok: true });
+    } catch {
+      return res.status(503).json({ ok: false, error: 'No se pudo comprobar el turno o cerrar la sesión. Reintenta.' });
+    }
   });
   router.use((req, res, next) => {
     if ((req as any).portal) return next();
@@ -437,27 +463,22 @@ export function installPortal(app: Router, db: Database, qr: (id: string, role: 
       console.error('portal history error:', error); res.status(503).json({ ok: false, error: 'No se pudo cargar el historial.' });
     }
   });
-  router.get('/history.pdf', async (req, res) => {
-    if ((req as any).portal?.role === 'member') return res.status(403).json({ ok: false, error: 'El historial no está disponible para estudiantes.' });
-    try {
-      const { data: rows } = await readHistoryPage(db, (req as any).portal, req.query);
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', 'attachment; filename="historial-accesos.pdf"');
-      const document = new PDFDocument({ size: 'A4', margin: 36 });
-      document.pipe(res);
-      document.fontSize(16).text('Historial de control de accesos - página consultada');
-      document.fontSize(9).text(`Generado: ${new Date().toLocaleString('es-CL')} | Registros: ${rows.length}`);
-      document.moveDown();
-      rows.forEach((row, index) => {
-        if (document.y > 760) document.addPage();
-        document.fontSize(8).text(`${index + 1}. ${new Date(row.timestamp).toLocaleString('es-CL')} | ${row.name} | ${row.tipoUsuario} | ${row.sede} | ${row.method} | ${row.accessType || '-'} | ${row.authorized ? 'AUTORIZADO' : 'RECHAZADO'} | ${row.reason} | Validó: ${row.validatedBy}`);
-      });
-      document.end();
-    } catch (error) {
-      if (error instanceof HistoryInputError) return res.status(400).json({ ok: false, error: error.message });
-      console.error('portal history PDF error:', error); res.status(503).json({ ok: false, error: 'No se pudo exportar el historial.' });
-    }
-  });
+  for (const format of ['pdf', 'xlsx'] as const) {
+    router.get('/history.' + format, async (req, res) => {
+      if ((req as any).portal?.role === 'member') return res.status(403).json({ ok: false, error: 'El historial no está disponible para estudiantes.' });
+      try {
+        const { data: rows } = await readHistoryPage(db, (req as any).portal, req.query);
+        const buffer = format === 'pdf' ? await historyPdf(rows, req.query) : await historyWorkbook(rows, req.query);
+        res.setHeader('Content-Type', format === 'pdf' ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', 'attachment; filename="historial-accesos.' + format + '"');
+        return res.send(buffer);
+      } catch (error) {
+        if (error instanceof HistoryInputError) return res.status(400).json({ ok: false, error: error.message });
+        console.error('portal history export error:', error);
+        return res.status(503).json({ ok: false, error: 'No se pudo exportar el historial.' });
+      }
+    });
+  }
   router.get('/summary', async (req, res) => {
     try {
       const user: Profile = (req as any).portal;
@@ -481,10 +502,10 @@ export function installPortal(app: Router, db: Database, qr: (id: string, role: 
     const user: Profile = (req as any).portal;
     if (user.role !== 'guard') return res.status(403).json({ ok: false, error: 'Solo guardias pueden iniciar turno.' });
     try {
-      const shift = await startShift(db, user.id, user.uid, String(req.body?.notes || ''));
+      const shift = await startShift(db, user.id, user.uid, String(req.body?.notes || ''), () => guardPortalSessionCurrent(db, req, user));
       if (!shift) return res.status(409).json({ ok: false, error: 'Ya tienes un turno activo.' });
       res.status(201).json({ ok: true, active: true, shift });
-    } catch { res.status(503).json({ ok: false, error: 'No se pudo iniciar el turno.' }); }
+    } catch (error) { if (error instanceof GuardSessionEnded) return res.status(401).json({ok:false,error:'Inicia sesión para continuar.'}); res.status(503).json({ ok: false, error: 'No se pudo iniciar el turno.' }); }
   });
   router.post('/guard/shift/end', async (req, res) => {
     const user: Profile = (req as any).portal;
@@ -504,7 +525,7 @@ export function installPortal(app: Router, db: Database, qr: (id: string, role: 
     let shiftId:string|null=null;
     const reject=async(status:number,reason:string,body:object)=>{
       try{await db.ref('accessHistory/'+eventId).set(auditRecord(eventId,{validationMode:'manual',authorized:false,
-        outcome:'denied',publication:'published',reason,validatedById:user.uid,validatedByRole:'guard',guardId:user.id,shiftId,
+        outcome:'denied',publication:'published',reason,validatedById:user.uid,validatedByName:user.name,validatedByRole:'guard',guardId:user.id,shiftId,
         accessPoint:process.env.ACCESS_POINT_LABEL||null}));}
       catch{return res.status(503).json({ok:false,reason:'AUDIT_UNAVAILABLE',error:'No se registró el ingreso. No se pudo registrar el rechazo.'});}
       return res.status(status).json(body);

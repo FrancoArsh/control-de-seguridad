@@ -62,8 +62,10 @@ async function endShiftLocked(db: Database, guardId: string, shiftId: string, ac
   } finally { ref.off('value', listener); }
 }
 
-export async function startShift(db: Database, guardId: string, actor: string, notes: string) {
+export class GuardSessionEnded extends Error {}
+export async function startShift(db: Database, guardId: string, actor: string, notes: string, authorize?: () => Promise<boolean>) {
   return withGuardOperation(db, guardId, 'start-shift', async () => {
+    if (authorize && !await authorize()) throw new GuardSessionEnded();
     const guard = (await db.ref(`guards/${guardId}`).get()).val();
     if (!guard || guard.active === false) throw new Error('Guard disabled');
     return startShiftLocked(db, guardId, actor, notes);

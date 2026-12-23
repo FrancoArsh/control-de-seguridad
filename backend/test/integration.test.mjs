@@ -469,6 +469,13 @@ test('mantiene sesiones independientes entre pestañas del portal', async () => 
   assert.ok(users.body.data.every(row => !row.token && !row.qrDataUrl));
   const studentHeaders = { ...adminHeaders, 'x-portal-tab': 'tab-student' };
   assert.equal((await request('/portal/users', { headers: studentHeaders })).response.status, 403);
+  const guardShift = await request('/portal/guard/shift', { headers: guardHeaders });
+  if (guardShift.body.active) {
+    const blockedLogout = await request('/portal/logout', { method: 'POST', headers: guardHeaders, body: '{}' });
+    assert.equal(blockedLogout.response.status, 409);
+    assert.equal(blockedLogout.body.reason, 'SHIFT_ACTIVE');
+    assert.equal((await request('/portal/guard/shift/end', { method: 'POST', headers: guardHeaders, body: '{}' })).response.status, 200);
+  }
   const logout = await request('/portal/logout', { method: 'POST', headers: guardHeaders, body: '{}' });
   assert.equal(logout.response.status, 200);
   assert.match(logout.response.headers.get('set-cookie'), /^control_session_tab-guard=;/);

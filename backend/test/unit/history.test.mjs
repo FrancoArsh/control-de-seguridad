@@ -96,3 +96,17 @@ test('registro por RUT, filtro por persona y prioridad del guardia asignado', as
   assert.equal((await readHistoryPage(db, admin, { role: 'guard' })).data.length, 0);
   assert.equal((await readHistoryPage(db, { role: 'guard', id: 'g2', uid: 'actor' }, {})).data.length, 0);
 });
+
+test('administrator filters historical guard names, respecting accents, scope and combined filters',async()=>{
+ const base={name:'Persona de prueba',timestamp:100,studentUid:'s1',sede:'Chillán',tipoUsuario:'Docente',authorized:true,validationMode:'manual'};
+ const db=database([
+ {...base,key:'a',guardId:'g1',validatedById:'uid-g1',validatedByName:'Álvaro Muñoz',validatedByRole:'guard'},
+ {...base,key:'b',guardId:'g2',validatedById:'uid-g2',validatedByName:'Carolina Soto',validatedByRole:'guard'},
+ {...base,key:'c',validatedById:'admin',validatedByName:'Álvaro Muñoz',validatedByRole:'admin'},
+ {...base,key:'d',guardId:'g1',validatedByName:'Álvaro Muñoz',authorized:false}
+ ]);
+ assert.deepEqual((await readHistoryPage(db,admin,{validator:'alvaro munoz',outcome:'yes',sede:'chillan'})).data.map(r=>r.key),['a']);
+ assert.deepEqual((await readHistoryPage(db,admin,{validator:'MUÑOZ'})).data.map(r=>r.key),['d','a']);
+ assert.equal((await readHistoryPage(db,{role:'guard',id:'g2',uid:'uid-g2'},{validator:'alvaro'})).data.length,0);
+ assert.throws(()=>parseHistoryQuery({validator:['Guardia']}),HistoryInputError);
+});

@@ -6,11 +6,10 @@ let user, scanner, scanning = false, busy = false, viewVersion = 0, qrTimer;
 let sessionTimer, sessionCheck;
 let cameraStarting = false, cameraStopping = false, cameraGeneration = 0, cameraQueue, presentationMarkedAt = null;
 let history = [], guards = [];
-let filteredHistory = [];
 let guardCursors = [''], guardPage = 0, guardNext = null, guardTo = 0, guardRequest = 0;
 let historyCursors = [''], historyPage = 0, historyNext = null, historyQuery = '', historyRequest = 0, historyTimer;
 let editingUser, userDirectory = [];
-const historyFields = ['history-filter','history-date','history-sede','history-role','history-result','history-mode','history-registry'];
+const historyFields = ['history-filter','history-date','history-sede','history-role','history-validator','history-result','history-mode','history-registry'];
 function clearHistoryFilters() {
   for (const id of historyFields) $(id).value = $(id).tagName === 'SELECT' ? 'all' : '';
   $('history-registry').disabled = false;
@@ -29,8 +28,8 @@ $('guards-view').querySelector('.section-intro').insertAdjacentHTML('afterend', 
 $('guards-view').querySelector('#guard-report-groups').insertAdjacentHTML('beforebegin', '<p id="guard-count" role="status"></p><nav class="history-pagination" aria-label="Páginas de turnos"><button id="guard-prev" type="button" aria-label="Página anterior" title="Página anterior" disabled>←</button><button id="guard-next" type="button" aria-label="Página siguiente" title="Página siguiente" disabled>→</button></nav>');
 $('guard-prev').onclick = () => loadGuardReport(false, guardPage - 1);
 $('guard-next').onclick = () => { if (guardNext) { guardCursors[guardPage + 1] = guardNext; loadGuardReport(false, guardPage + 1); } };
+$('download-xlsx').textContent = 'Excel (.xlsx) de esta página';
 $('download-pdf').textContent = 'PDF de esta página';
-$('download-csv').textContent = 'CSV de esta página';
 const historyFilters = document.createElement('details');
 historyFilters.className = 'history-filter-panel';
 historyFilters.open = !matchMedia('(max-width: 650px)').matches;
@@ -126,13 +125,14 @@ async function checkSession() {
   finally { if (sessionCheck === checkedUser) sessionCheck = null; }
 }
 async function showLogin(message = '') {
+  if ($('shift-logout-dialog').open) $('shift-logout-dialog').close();
   clearInterval(sessionTimer);
   $('workspace').hidden = true;
   stopGuardRefresh(); guardRequest++; guardCursors = ['']; guardNext = null; guardPage = 0; guardTo = 0;
   for (const id of ['guard-rows', 'guard-active-rows', 'guard-idle-rows', 'guard-stats']) $(id).replaceChildren();
   for (const id of ['guard-count', 'guard-active-note']) $(id).textContent = '';
   clearAdminQr(); $('admin-qr-dialog').close(); $('edit-dialog').close(); editingUser = null;
-  historyRequest++; clearTimeout(historyTimer); filteredHistory = []; historyQuery = '';
+  historyRequest++; clearTimeout(historyTimer); historyQuery = '';
   user = null; viewVersion++; stopStudentQr(); await stopCamera();
   $('workspace').hidden = true; $('login').hidden = false; $('boot').hidden = true;
   $('login-form').reset();
@@ -168,11 +168,13 @@ async function enter(profile) {
   $('shift-title').textContent = 'Turno';
   $('shift-status').textContent = 'Consultando turno…';
   $('guard-exception-panel').hidden = user.role !== 'guard';
+  $('history-validator-box').hidden = user.role !== 'admin';
   $('report-actions').hidden = false;
   $('download-pdf').hidden = false;
   $('username').textContent = user.name;
-  $('role').textContent = { admin: 'Administración', guard: 'Guardia operativa', member: 'Comunidad' }[user.role];
-  $('portal-type').textContent = user.role === 'guard' ? 'Portal de Guardia' : user.role === 'admin' ? 'Panel de Administración' : 'Portal de acceso';
+  const accountLabel = profileLabel(user);
+  $('role').textContent = accountLabel;
+  $('portal-type').textContent = 'Portal de acceso · ' + accountLabel;
   $('nav').innerHTML = allowed().map(navLink).join('');
   $('shortcuts').innerHTML = allowed().filter(k => k !== 'inicio').map(navLink).join('');
   await navigate();
@@ -217,7 +219,7 @@ async function navigate() {
       const result = await api('/portal/summary');
       if (version !== viewVersion) return;
       $('stats').innerHTML = user.role === 'guard'
-        ? stat('Guardia', user.name) + stat('Identificador', user.id)
+        ? stat('Guardia', user.name)
         : guardStats(result.guardCounts);
       if (user.role === 'admin') {
         const button = document.createElement('button');
@@ -329,12 +331,7 @@ function filterUsers() {
   const search = normalize($('user-filter').value), state = $('user-state').value;
   const rut = /^[\d.k -]+$/.test(search) && search.replace(/[.\s-]/g, '');
   const rows = userDirectory.filter(row => {
-    if (state === 'active' && !row.active || state === 'inactive' && row.active || state === 'missing' && row.rut) return false;
-    const issues = row.issues || [];
-    if (state === 'incomplete' && !issues.length) return false;
-    if (state === 'email' && !issues.some(issue => issue.startsWith('correo_'))) return false;
-    if (state === 'demo' && !row.demonstration) return false;
-    if (state === 'unlinked' && row.uid || state === 'mailbox' && row.recoverable) return false;
+    if (state === 'active' && !row.active || state === 'inactive' && row.active) return false;
     return normalize([row.name, row.email, profileLabel(row)].join(' ')).includes(search) ||
       (rut && String(row.rut || '').toLowerCase().replace(/[.\s-]/g, '').includes(rut));
   });
@@ -392,7 +389,7 @@ function renderUsers(rows) {
 async function loadHistory(reset = false, target = historyPage) {
   const request = ++historyRequest, version = viewVersion;
   if (reset) { historyCursors = ['']; target = 0; }
-  const params = reset ? new URLSearchParams({ limit: '100', search: $('history-filter').value, sede: $('history-sede').value, role: $('history-role').value, outcome: $('history-result').value, mode: $('history-mode').value, registry: $('history-registry').value }) : new URLSearchParams(historyQuery);
+  const params = reset ? new URLSearchParams({ limit: '100', search: $('history-filter').value, sede: $('history-sede').value, role: $('history-role').value, validator: user.role === 'admin' ? $('history-validator').value : '', outcome: $('history-result').value, mode: $('history-mode').value, registry: $('history-registry').value }) : new URLSearchParams(historyQuery);
   if (reset && $('history-date').value) {
     const start = new Date(`${$('history-date').value}T00:00:00`), end = new Date(start);
     end.setDate(end.getDate() + 1);
@@ -400,7 +397,7 @@ async function loadHistory(reset = false, target = historyPage) {
   }
   params.delete('cursor');
   if (historyCursors[target]) params.set('cursor', historyCursors[target]);
-  for (const id of ['history-prev', 'history-next', 'download-csv', 'download-pdf']) $(id).disabled = true;
+  for (const id of ['history-prev', 'history-next', 'download-xlsx', 'download-pdf']) $(id).disabled = true;
   $('history-count').textContent = 'Cargando movimientos…';
   try {
     const result = await api(`/portal/history?${params}`);
@@ -409,21 +406,29 @@ async function loadHistory(reset = false, target = historyPage) {
     historyQuery = params.toString(); historyPage = target; historyNext = result.nextCursor;
     history = result.data; renderHistory();
     $('history-prev').disabled = target === 0; $('history-next').disabled = !historyNext;
-    $('download-csv').disabled = $('download-pdf').disabled = !history.length;
+    $('download-xlsx').disabled = $('download-pdf').disabled = !history.length;
   } catch (error) {
     if (request === historyRequest && version === viewVersion) {
-      history = []; filteredHistory = []; $('history-rows').replaceChildren();
+      history = []; $('history-rows').replaceChildren();
       $('history-mobile').replaceChildren();
       $('history-count').textContent = error.message;
     }
   }
 }
+const historyDayFormat = new Intl.DateTimeFormat('es-CL', {day:'2-digit',month:'short',year:'numeric'});
+const historyHourFormat = new Intl.DateTimeFormat('es-CL', {hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+function historyDateMarkup(value) {
+  const instant = new Date(value);
+  if (!value || !Number.isFinite(instant.getTime())) return '<span class="history-date-empty">Sin fecha registrada</span>';
+  const parts = Object.fromEntries(historyDayFormat.formatToParts(instant).map(part => [part.type,part.value]));
+  const day = [parts.day,parts.month.replace(/\.$/,''),parts.year].join(' ');
+  return `<time class="history-date" datetime="${instant.toISOString()}"><span class="history-date-day">${escape(day)}</span><span class="history-date-hour">${escape(historyHourFormat.format(instant))}</span></time>`;
+}
 function renderHistory() {
   const rows = history;
   $('history-count').textContent = `Página ${historyPage + 1} · ${rows.length} ${rows.length === 1 ? 'registro' : 'registros'}${!rows.length && historyNext ? ' · Hay más movimientos por consultar' : ''}`;
-  filteredHistory = rows;
-  $('history-mobile').innerHTML = rows.map(v => `<details class="history-item"><summary><span><strong>${escape(v.name)}</strong><time>${escape(date(v.timestamp))}</time>${v.validationMode === 'manual' ? `<small class="subvalue">Excepción · ${escape(v.tipoUsuario || 'Sin clasificación')}</small>` : ''}</span><span class="badge ${v.authorized ? '' : 'bad'}">${v.authorized ? 'Autorizado' : 'Rechazado'}</span></summary><dl><dt>${v.rut ? 'RUT' : 'Identificador'}</dt><dd>${escape(v.rut || v.id)}</dd><dt>Movimiento</dt><dd>${movementLabel(v)}</dd><dt>Sede</dt><dd>${escape(v.sede)}</dd><dt>Tipo</dt><dd>${escape(v.tipoUsuario)}</dd><dt>Motivo</dt><dd>${escape(v.reason === 'ok' ? 'Acceso válido' : v.reason)}</dd><dt>Validó</dt><dd>${escape(v.validatedBy)}</dd></dl></details>`).join('') || '<p class="empty">No hay movimientos para mostrar en esta página.</p>';
-  $('history-rows').innerHTML = rows.map(v => `<tr><td>${escape(date(v.timestamp))}</td><td>${escape(v.name)}<small class="subvalue">${escape(v.rut ? 'RUT ' + v.rut : v.id)}</small></td><td>${escape(v.sede || 'Sin sede')}</td><td>${escape(v.tipoUsuario || 'Sin tipo')}</td><td>${movementLabel(v)}</td><td><span class="badge ${v.authorized ? '' : 'bad'}">${v.authorized ? 'Autorizado' : 'Rechazado'}</span></td><td>${escape(v.reason === 'ok' ? 'Acceso válido' : v.reason)}</td><td>${escape(v.validatedBy || 'Sin registrar')}</td></tr>`).join('') || '<tr><td colspan="8" class="empty">No hay movimientos para estos filtros.</td></tr>';
+  $('history-mobile').innerHTML = rows.map(v => `<details class="history-item"><summary><span><strong>${escape(v.name)}</strong>${historyDateMarkup(v.timestamp)}${v.validationMode === 'manual' ? `<small class="subvalue">Excepción · ${escape(v.tipoUsuario || 'Sin clasificación')}</small>` : ''}</span><span class="badge ${v.authorized ? '' : 'bad'}">${v.authorized ? 'Autorizado' : 'Rechazado'}</span></summary><dl><dt>${v.rut ? 'RUT' : 'Identificador'}</dt><dd>${escape(v.rut || v.id)}</dd><dt>Movimiento</dt><dd>${movementLabel(v)}</dd><dt>Sede</dt><dd>${escape(v.sede)}</dd><dt>Tipo</dt><dd>${escape(v.tipoUsuario)}</dd><dt>Motivo</dt><dd>${escape(v.reason === 'ok' ? 'Acceso válido' : v.reason)}</dd><dt>Validó</dt><dd>${escape(v.validatedBy)}</dd></dl></details>`).join('') || '<p class="empty">No hay movimientos para mostrar en esta página.</p>';
+  $('history-rows').innerHTML = rows.map(v => `<tr><td>${historyDateMarkup(v.timestamp)}</td><td>${escape(v.name)}<small class="subvalue">${escape(v.rut ? 'RUT ' + v.rut : v.id)}</small></td><td>${escape(v.sede || 'Sin sede')}</td><td>${escape(v.tipoUsuario || 'Sin tipo')}</td><td>${movementLabel(v)}</td><td><span class="badge ${v.authorized ? '' : 'bad'}">${v.authorized ? 'Autorizado' : 'Rechazado'}</span></td><td>${escape(v.reason === 'ok' ? 'Acceso válido' : v.reason)}</td><td>${escape(v.validatedBy || 'Sin registrar')}</td></tr>`).join('') || '<tr><td colspan="8" class="empty">No hay movimientos para estos filtros.</td></tr>';
 }
 let guardRefreshTimer, guardController;
 function stopGuardRefresh() {
@@ -501,7 +506,7 @@ function renderGuards(roster, activeOnly = false) {
   const enabledRoster = roster === null ? null : roster.filter(guard => guard.active !== false);
   const enabledIds = enabledRoster && new Set(enabledRoster.map(guard => guard.id));
   const rows = guards.filter(v => v.active !== false && (!enabledIds || enabledIds.has(v.id))).map(v => v.countsComplete === false ? { ...v, approvedAccesses: `≥ ${v.approvedAccesses}`, rejectedAccesses: `≥ ${v.rejectedAccesses}`, totalAccesses: `≥ ${v.totalAccesses} (parcial)` } : v);
-  const renderRows = records => records.map(v => `<tr><td>${escape(v.name)}<small class="subvalue">${escape(v.id)}</small></td><td>${escape(v.email || 'Sin correo asociado')}</td><td>${v.shiftActive ? '<span class="badge">Activo</span>' : v.shiftId ? '<span class="badge bad">Finalizado</span>' : 'Sin turno'}</td><td>${escape(date(v.startTimestamp))}</td><td>${escape(date(v.endTimestamp))}</td><td>${escape(v.approvedAccesses)}</td><td>${escape(v.rejectedAccesses)}</td><td>${escape(v.totalAccesses)}</td></tr>`).join('');
+  const renderRows = records => records.map(v => `<tr><td>${escape(v.name)}<small class="subvalue">${escape(v.id)}</small></td><td>${escape(v.email || 'Sin correo asociado')}</td><td>${v.shiftActive ? '<span class="badge">Activo</span>' : v.shiftId ? '<span class="badge bad">Finalizado</span>' : 'Sin turno'}</td><td>${v.startTimestamp ? historyDateMarkup(v.startTimestamp) : '<span class="history-date-empty">Sin registro</span>'}</td><td>${v.endTimestamp ? historyDateMarkup(v.endTimestamp) : '<span class="history-date-empty">'+(v.shiftActive ? 'En curso' : 'Sin registro')+'</span>'}</td><td>${escape(v.approvedAccesses)}</td><td>${escape(v.rejectedAccesses)}</td><td>${escape(v.totalAccesses)}</td></tr>`).join('');
   const buckets = { active: [], finished: [], idle: [] };
   for (const row of rows) {
     buckets[row.shiftActive ? 'active' : row.shiftId ? 'finished' : 'idle'].push(row);
@@ -674,14 +679,44 @@ async function validate(value, sample = null) {
 }
 
 installAuthUi({ $, api, enter });
+async function goToShiftToLogout() {
+  const operator = user;
+  if (operator?.role !== 'guard') return;
+  window.history.replaceState(null, '', '#inicio');
+  await navigate();
+  if (operator === user) {
+    $('status').textContent = 'Debes finalizar tu turno antes de cerrar sesión.';
+    if (!$('end-shift').disabled) $('end-shift').focus();
+  }
+}
+$('shift-logout-action').onclick = async () => {
+  $('shift-logout-dialog').close();
+  await goToShiftToLogout();
+};
+async function showShiftLogoutAlert(message) {
+  closeMenu();
+  const modal = $('shift-logout-dialog');
+  $('shift-logout-message').textContent = message;
+  if (typeof modal.showModal === 'function') {
+    if (!modal.open) modal.showModal();
+  } else {
+    // Fallback on older browsers without the native dialog element.
+    window.alert(message);
+    await goToShiftToLogout();
+  }
+}
 $('logout').onclick = async () => {
+  const operator = user;
   $('logout').disabled = true;
   try {
     await api('/portal/logout', {});
     for (const key of ['idToken','admin_user','admin_uid','guard_auth_token','guard_auth_guardid']) { localStorage.removeItem(key); sessionStorage.removeItem(key); }
     await showLogin(); location.hash = '';
-  } catch (error) { $('status').textContent = error.message; }
-  finally { $('logout').disabled = false; }
+  } catch (error) {
+    if (operator && operator === user && user.role === 'guard' && error.reason === 'SHIFT_ACTIVE') {
+      await showShiftLogoutAlert(error.message);
+    } else if (operator === user) $('status').textContent = error.message;
+  } finally { $('logout').disabled = false; }
 };
 function closeMenu(restoreFocus = false) {
   $('sidebar').classList.remove('open'); $('menu').setAttribute('aria-expanded', 'false');
@@ -706,28 +741,24 @@ $('edit-form').onsubmit = async event => {
   } catch (error) { $('edit-status').textContent = error.message; }
   finally { submit.disabled = false; }
 };
-$('download-csv').onclick = async () => {
+async function downloadHistoryReport(format) {
+  const operator = user, version = historyRequest, view = viewVersion, page = historyPage+1;
+  const button = $('download-'+format);
+  if (!user || button.disabled || $('history-view').hidden) return;
+  button.disabled = true;
   try {
-    const { historyCsv } = await import('/js/report.mjs');
-    if (!user || $('download-csv').disabled) return;
-    const url = URL.createObjectURL(new Blob([historyCsv(filteredHistory)], { type: 'text/csv;charset=utf-8' }));
-    const link = document.createElement('a');
-    link.href = url; link.download = `historial-pagina-${historyPage + 1}.csv`; link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  } catch { $('status').textContent = 'No se pudo exportar el historial.'; }
-};
-$('download-pdf').onclick = async () => {
-  const operator = user, version = historyRequest;
-  try {
-    const response = await fetch(`/portal/history.pdf?${historyQuery}`, { credentials: 'same-origin', headers: portalHeaders(), cache: 'no-store' });
-    if (!response.ok) throw new Error('No se pudo exportar el PDF.');
+    const response = await fetch(`/portal/history.${format}?${historyQuery}`, { credentials:'same-origin',headers:portalHeaders(),cache:'no-store' });
+    if(!response.ok) throw new Error('No se pudo exportar el informe.');
     const documentBlob = await response.blob();
-    if (operator !== user || version !== historyRequest) return;
+    if(operator !== user || version !== historyRequest || view !== viewVersion) return;
     const url = URL.createObjectURL(documentBlob);
-    const link = document.createElement('a'); link.href = url; link.download = 'historial-accesos.pdf'; link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  } catch (error) { $('status').textContent = error.message; }
-};
+    const link=document.createElement('a');link.href=url;link.download=`historial-pagina-${page}.${format}`;link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+  } catch(error) {if(operator===user && version===historyRequest && view===viewVersion)$('status').textContent=error.message;}
+  finally {if(operator===user && version===historyRequest && view===viewVersion)button.disabled=!history.length;}
+}
+$('download-pdf').onclick = () => downloadHistoryReport('pdf');
+$('download-xlsx').onclick = () => downloadHistoryReport('xlsx');
 $('history-reset').onclick = () => {
   clearTimeout(historyTimer); clearHistoryFilters(); loadHistory(true);
 };
@@ -737,7 +768,7 @@ for (const id of historyFields) $(id).oninput = () => {
   if (qrOnly) $('history-registry').value = 'all';
   $('history-registry').disabled = qrOnly;
   clearTimeout(historyTimer); historyRequest++;
-  for (const control of ['history-prev', 'history-next', 'download-csv', 'download-pdf']) $(control).disabled = true;
+  for (const control of ['history-prev', 'history-next', 'download-xlsx', 'download-pdf']) $(control).disabled = true;
   historyTimer = setTimeout(() => { if (user && !$('history-view').hidden) loadHistory(true); }, 350);
 };
 $('history-prev').onclick = () => loadHistory(false, historyPage - 1);
@@ -752,7 +783,7 @@ $('user-form').onsubmit = async event => {
   const operator = user, selected = $('user-role').value;
   try {
     await api('/portal/users', { name: $('user-name').value.trim(), rut: $('user-rut').value.trim(),
-      email: $('user-email').value.trim(), password: $('user-password').value, demonstration: $('user-demonstration').checked,
+      email: $('user-email').value.trim(), password: $('user-password').value, demonstration: false,
       role: selected === 'teacher' ? 'member' : selected, tipoUsuario: selected === 'teacher' ? 'Docente' : 'Estudiante' });
     if (operator !== user) return;
     $('user-form').reset(); $('user-form-status').textContent = 'Usuario creado correctamente.'; await navigate();

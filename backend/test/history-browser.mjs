@@ -135,7 +135,7 @@ try {
     await page.locator('#user-state').selectOption('all');
     await page.locator('#user-rows').getByText('Otro perfil').waitFor();
     assert.equal(await page.locator('[data-qr-id]').count(), 1);
-    await page.locator('#user-state').selectOption('missing');
+    await page.locator('#user-state').selectOption('inactive');
     assert.equal(await page.locator('[data-qr-id]').count(), 0);
     await page.locator('#user-state').selectOption('all');
     await page.locator('#user-filter').fill('12.345.678-5');
@@ -154,13 +154,12 @@ try {
     await page.locator('#user-rut').fill('12.345.678-5');
     await page.locator('#user-email').fill('demo@example.test');
     await page.locator('#user-password').fill('Synthetic Fixture 31');
-    assert.equal(await page.locator('#user-demonstration').isChecked(), false);
-    await page.locator('#user-demonstration').check();
+    assert.equal(await page.locator('#user-demonstration').count(), 0);
     await page.locator('#user-form button[type=submit]').click();
     await page.waitForFunction(() => document.querySelector('#user-form-status').textContent.includes('creado correctamente'));
-    assert.equal(demoAccount.demonstration, true);
-    await page.locator('#user-filter').fill('');
-    await page.locator('#user-state').selectOption('demo');
+    assert.equal(demoAccount.demonstration, false);
+    await page.locator('#user-filter').fill('Persona de demostración');
+    await page.locator('#user-state').selectOption('active');
     await page.locator('#user-rows').getByText('Persona de demostración').waitFor();
     assert.equal(await page.locator('#user-rows').getByText('Nombre literal').count(), 0);
     await page.evaluate(() => { location.hash = '#guards'; });

@@ -9,6 +9,7 @@ import { initializeApp, deleteApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getDatabase } from 'firebase-admin/database';
 import { historyCsv } from '../../frontend/js/report.mjs';
+import { unzipSync, strFromU8 } from 'fflate';
 
 test('OBJ-17: matriz de permisos de cuatro perfiles y exportaciones segregadas', {timeout:45000}, async()=>{
  const root=path.resolve(import.meta.dirname,'..');
@@ -63,6 +64,7 @@ test('OBJ-17: matriz de permisos de cuatro perfiles y exportaciones segregadas',
     '/portal/guard/shift':[403,403,200,403],
     '/portal/history':[403,403,200,200],
     '/portal/history.pdf':[403,403,200,200],
+    '/portal/history.xlsx':[403,403,200,200],
     '/portal/qr':[200,200,200,200],
     '/portal/summary':[200,200,200,200]
   };
@@ -74,6 +76,10 @@ test('OBJ-17: matriz de permisos de cuatro perfiles y exportaciones segregadas',
    assert.ok(cookie,kind);
    const profile=await (await request('/portal/me',{cookie})).json();
    assert.equal(profile.user.role,u.role,kind);
+   if(kind==='student'||kind==='teacher'){
+     const expectedKind=kind==='teacher'?'Docente':'Estudiante';
+     assert.equal(profile.user.tipoUsuario,expectedKind);
+   }else assert.equal(profile.user.tipoUsuario,undefined);
    for(const [endpoint,statuses] of Object.entries(expected)){
      const response=await request(endpoint,{cookie});
      assert.equal(response.status,statuses[ordinal],kind+' '+endpoint);
@@ -83,6 +89,14 @@ test('OBJ-17: matriz de permisos de cuatro perfiles y exportaciones segregadas',
        const csv=historyCsv(rows);
        assert.ok(csv.includes('"'+String.fromCharCode(39)+'=2+3"'),'neutraliza fórmula en CSV');
        assert.equal(csv.includes(marker),kind==='admin');
+     }
+     if(endpoint==='/portal/history.xlsx' && response.ok){
+       assert.match(response.headers.get('content-type')||'',/^application\/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet/);
+       const zip=unzipSync(new Uint8Array(await response.arrayBuffer()));
+       const sheet=strFromU8(zip['xl/worksheets/sheet1.xml']);
+       assert.equal(sheet.includes(marker),kind==='admin');
+       assert.ok(sheet.includes('=2+3'));
+       assert.ok(!sheet.includes('<f>'));
      }
      if(endpoint==='/portal/history.pdf' && response.ok){
        assert.match(response.headers.get('content-type')||'',/^application\/pdf\b/);
@@ -104,6 +118,15 @@ test('OBJ-17: matriz de permisos de cuatro perfiles y exportaciones segregadas',
      assert.ok(list.data.some(row=>row.uid===demo.uid&&row.demonstration===true));
    }else{
      assert.equal((await request('/portal/users',{cookie,body:demoInput})).status,403,'solo administracion puede registrar una cuenta demo');
+   }
+   if(kind==='guard'){
+     assert.equal((await request('/portal/guard/shift/start',{cookie,body:{}})).status,201);
+     const blocked=await request('/portal/logout',{cookie,body:{}});
+     assert.equal(blocked.status,409);
+     assert.equal((await blocked.json()).reason,'SHIFT_ACTIVE');
+     assert.equal((await request('/portal/me',{cookie})).status,200);
+     assert.equal((await (await request('/portal/guard/shift',{cookie})).json()).active,true);
+     assert.equal((await request('/portal/guard/shift/end',{cookie,body:{}})).status,200);
    }
    const logOut=await request('/portal/logout',{cookie,body:{}});
    assert.equal(logOut.status,200);
