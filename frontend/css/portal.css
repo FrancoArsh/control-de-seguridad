@@ -221,3 +221,7 @@ dialog::backdrop{background:rgba(23,26,31,.65)}
 .credential{max-width:490px;padding:clamp(12px,4vw,24px)}
 .credential #my-qr,#admin-qr-dialog #admin-qr-image{width:min(100%,400px);height:auto;aspect-ratio:1;max-width:100%;padding:0;border:0;border-radius:0;background:#fff;box-sizing:border-box;image-rendering:pixelated}
 #reader{max-width:740px}
+
+/* Public portal QR: readable at mobile and desktop widths, without a displayed URL. */
+#presentation-qr-dialog{box-sizing:border-box;width:min(calc(100% - 32px),420px);max-height:calc(100% - 32px);overflow:auto;text-align:center}
+#presentation-qr-image:not([hidden]){display:block;width:min(100%,330px);height:auto;aspect-ratio:1;margin:14px auto;background:#fff;image-rendering:pixelated}

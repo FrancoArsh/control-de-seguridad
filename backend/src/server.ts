@@ -652,6 +652,16 @@ app.get("/presence", requireFirebaseAdmin, (_req, res) => {
   res.status(410).json({ ok: false, error: 'El registro de ingresos no permite determinar el aforo.' });
 });
 
+// The presentation QR opens the public portal, never authorizes an entry.
+app.get('/admin/presentation-qr', requireFirebaseAdmin, async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    return res.json({ ok: true, qrDataUrl: await renderAccessQr('https://control-seguridad-arias.onrender.com/portal.html') });
+  } catch {
+    return res.status(500).json({ ok: false, error: 'No se pudo mostrar el QR.' });
+  }
+});
+
 app.get("/admin/metrics", requireFirebaseAdmin, async (req, res) => {
   try {
     const now = Date.now();

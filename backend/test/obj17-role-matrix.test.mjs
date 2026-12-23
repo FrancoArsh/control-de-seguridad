@@ -59,6 +59,7 @@ test('OBJ-17: matriz de permisos de cuatro perfiles y exportaciones segregadas',
   assert.equal(ready,true,'servidor del emulador de la matriz no disponible');
   const expected={
     '/portal/users':[403,403,403,200],
+    '/admin/presentation-qr':[403,403,403,200],
     '/portal/guards':[403,403,403,200],
     '/portal/guard-report':[403,403,403,200],
     '/portal/guard/shift':[403,403,200,403],
@@ -83,6 +84,12 @@ test('OBJ-17: matriz de permisos de cuatro perfiles y exportaciones segregadas',
    for(const [endpoint,statuses] of Object.entries(expected)){
      const response=await request(endpoint,{cookie});
      assert.equal(response.status,statuses[ordinal],kind+' '+endpoint);
+     if(endpoint==='/admin/presentation-qr' && response.ok){
+       assert.match(response.headers.get('cache-control')||'',/no-store/);
+       const data=await response.json();
+       assert.deepEqual(Object.keys(data).sort(),['ok','qrDataUrl']);
+       assert.match(data.qrDataUrl,/^data:image\/png;base64,/);
+     }
      if(endpoint==='/portal/history' && response.ok){
        const rows=(await response.json()).data;
        assert.equal(rows.some(x=>x.name===marker),kind==='admin');

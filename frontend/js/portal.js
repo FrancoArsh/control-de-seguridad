@@ -22,6 +22,50 @@ function clearAdminQr() {
 }
 $('admin-qr-close').onclick = () => $('admin-qr-dialog').close();
 $('admin-qr-dialog').addEventListener('close', clearAdminQr);
+// A shareable QR for the public portal; not an access credential.
+const presentationDialog = document.createElement('dialog');
+presentationDialog.id = 'presentation-qr-dialog';
+presentationDialog.setAttribute('aria-labelledby', 'presentation-qr-title');
+presentationDialog.innerHTML = '<h2 id="presentation-qr-title">QR del portal</h2><p>Escanea para abrir el portal de Control de Seguridad.</p><img id="presentation-qr-image" alt="QR para abrir el portal" width="330" height="330" hidden><p id="presentation-qr-status" role="status"></p><button id="presentation-qr-close" type="button">Cerrar</button>';
+document.body.append(presentationDialog);
+let presentationVersion = 0;
+function resetPresentationQr() {
+  presentationVersion++;
+  $('presentation-qr-image').hidden = true;
+  $('presentation-qr-image').removeAttribute('src');
+  $('presentation-qr-status').textContent = '';
+}
+function closePresentationQr() {
+  resetPresentationQr();
+  if (presentationDialog.open) presentationDialog.close();
+}
+presentationDialog.addEventListener('close', resetPresentationQr);
+$('presentation-qr-close').onclick = closePresentationQr;
+function addPresentationShortcut() {
+  const button = document.createElement('button');
+  button.id = 'presentation-qr-open';
+  button.type = 'button';
+  button.textContent = 'QR del portal';
+  button.onclick = async () => {
+    if (user?.role !== 'admin') return;
+    resetPresentationQr();
+    const version = presentationVersion;
+    if (!presentationDialog.open) presentationDialog.showModal();
+    $('presentation-qr-status').textContent = 'Cargando QR...';
+    try {
+      const result = await api('/admin/presentation-qr');
+      if (version !== presentationVersion || !presentationDialog.open || user?.role !== 'admin') return;
+      if (!/^data:image\/png;base64,/.test(result.qrDataUrl)) throw new Error('QR no disponible.');
+      $('presentation-qr-image').src = result.qrDataUrl;
+      $('presentation-qr-image').hidden = false;
+      $('presentation-qr-status').textContent = '';
+    } catch (error) {
+      if (version === presentationVersion && presentationDialog.open) $('presentation-qr-status').textContent = error.message;
+    }
+  };
+  $('stats').append(button);
+}
+
 $('history-count').setAttribute('aria-live', 'polite');
 $('history-count').insertAdjacentHTML('afterend', '<nav class="history-pagination" aria-label="Páginas del historial"><button id="history-prev" type="button" title="Página anterior" aria-label="Página anterior" disabled>←</button><button id="history-next" type="button" title="Página siguiente" aria-label="Página siguiente" disabled>→</button></nav>');
 $('guards-view').querySelector('.section-intro').insertAdjacentHTML('afterend', '<div id="guard-stats" class="stats"></div>');
@@ -125,6 +169,7 @@ async function checkSession() {
   finally { if (sessionCheck === checkedUser) sessionCheck = null; }
 }
 async function showLogin(message = '') {
+  closePresentationQr();
   if ($('shift-logout-dialog').open) $('shift-logout-dialog').close();
   clearInterval(sessionTimer);
   $('workspace').hidden = true;
@@ -198,6 +243,7 @@ function stopStudentQr() {
 }
 async function navigate() {
   if (!user) return;
+  closePresentationQr();
   clearAdminQr(); $('admin-qr-dialog').close();
   stopGuardRefresh();
   const version = ++viewVersion;
@@ -223,6 +269,7 @@ async function navigate() {
         ? stat('Guardia', user.name)
         : guardStats(result.guardCounts);
       if (user.role === 'admin') {
+        addPresentationShortcut();
         const button = document.createElement('button');
         button.type = 'button';
         button.textContent = 'Consultar indicadores de las últimas 24 horas';
