@@ -105,6 +105,9 @@ try{
     Object.defineProperty(navigator,'onLine',{configurable:true,value:false});
     window.dispatchEvent(new Event('offline'));
    });
+   assert.ok(!await page.locator('#qr-value').isVisible());
+   await page.locator('#external-reader summary').click();
+   assert.ok(await page.locator('#qr-value').isVisible());
    await page.locator('#qr-value').fill('offline');
    await page.locator('#validate-button').click();
    await page.locator('#scan-result').getByText(/Sin conexión/).waitFor();

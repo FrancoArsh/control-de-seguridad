@@ -150,7 +150,7 @@ async function showLogin(message = '') {
   $('user-rows').replaceChildren(); $('guard-rows').replaceChildren();
   $('guard-stats').replaceChildren();
   for (const id of ['active', 'finished', 'idle']) $('guard-' + id + '-group').hidden = true;
-  $('scan-result').textContent = ''; $('qr-value').value = ''; $('user-password').value = '';
+  $('scan-result').textContent = ''; $('external-reader').open = false; $('qr-value').value = ''; $('user-password').value = '';
   $('exception-form').reset(); $('exception-status').textContent = '';
   history = []; guards = [];
   if (message) $('login-error').textContent = message;
@@ -206,6 +206,7 @@ async function navigate() {
   await stopCamera();
   if (version !== viewVersion) return;
   stopStudentQr();
+  $('external-reader').open = false; $('qr-value').value = '';
   for (const value of Object.values(views)) $(`${value}-view`).hidden = true;
   $(`${views[key]}-view`).hidden = false;
   closeMenu();
@@ -845,7 +846,7 @@ navigator.mediaDevices?.addEventListener?.('devicechange', refreshCameraDevices)
 async function startCamera() {
   if (cameraStarting || cameraStopping || scanning || user?.role !== 'guard' || document.hidden || $('scan-view').hidden) return;
   if (!window.isSecureContext) { showScanResult('La cámara requiere una conexión HTTPS segura.', 'camera'); return; }
-  if (!navigator.mediaDevices?.getUserMedia) { showScanResult('Este navegador no permite acceder a la cámara. Puedes utilizar el campo de código QR.', 'camera'); return; }
+  if (!navigator.mediaDevices?.getUserMedia) { showScanResult('Este navegador no permite acceder a la cámara. Usa un lector externo o registra una excepción por RUT desde Inicio.', 'camera'); return; }
   cameraStarting = true;
   const generation = ++cameraGeneration, version = viewVersion;
   const active = () => generation === cameraGeneration && version === viewVersion && !document.hidden && user?.role === 'guard' && !$('scan-view').hidden;
@@ -903,7 +904,7 @@ async function startCamera() {
       return;
     }
     if (active()) showScanResult(tools.cameraError(failure), 'camera');
-  } catch { if (active()) showScanResult('No se pudo abrir la cámara. Puedes utilizar el campo de código QR.', 'camera'); }
+  } catch { if (active()) showScanResult('No se pudo abrir la cámara. Usa un lector externo o registra una excepción por RUT desde Inicio.', 'camera'); }
   finally {
     cameraStarting = false;
     if (!scanning) $('scanner-status').textContent = '';

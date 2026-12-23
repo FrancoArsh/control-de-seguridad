@@ -215,6 +215,9 @@ try {
     await page.evaluate(() => { window.Html5Qrcode = class { async start() { throw new DOMException('Denied', 'NotAllowedError'); } }; });
     await page.locator('#start-camera').click();
     await page.waitForFunction(() => /denegado|no permite/.test(document.getElementById('scan-result').textContent));
+    assert.ok(!await page.locator('#qr-value').isVisible());
+    await page.locator('#external-reader summary').click();
+    assert.ok(await page.locator('#qr-value').isVisible());
     await page.locator('#qr-value').fill('synthetic-test-token');
     await page.locator('#validate-button').click();
     await page.waitForFunction(() => document.getElementById('scan-result').textContent.includes('Sin confirmación'));

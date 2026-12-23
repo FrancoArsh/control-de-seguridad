@@ -130,6 +130,9 @@ export async function verifyExceptionJourney({ baseUrl, adminEmail, guardEmail, 
     const { ACCESS_COOLDOWN_MS } = await import('../dist/access-transaction.js');
     await new Promise(resolve => setTimeout(resolve, Math.max(0, manualAt + ACCESS_COOLDOWN_MS + 100 - Date.now())));
     await guard.locator('#nav a[href="#scan"]').click();
+    assert.ok(!await guard.locator('#qr-value').isVisible());
+    await guard.locator('#external-reader summary').click();
+    assert.ok(await guard.locator('#qr-value').isVisible());
     await guard.locator('#qr-value').fill(token);
     await guard.locator('#validate-button').click();
     await guard.locator('#scan-result').getByText(/Entrada autorizada/).waitFor();

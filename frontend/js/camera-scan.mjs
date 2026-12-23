@@ -46,7 +46,7 @@ export function cameraError(error) {
   if (/NotAllowed|PermissionDenied|SecurityError/i.test(detail)) return 'Permiso de cámara denegado. Revisa los permisos del navegador.';
   if (/NotFound|DevicesNotFound/i.test(detail)) return 'No se encontró una cámara disponible.';
   if (/NotReadable|TrackStart/i.test(detail)) return 'La cámara está ocupada o no se puede iniciar. Cierra otras aplicaciones que la utilicen.';
-  return 'No se pudo abrir la cámara. Puedes utilizar el campo de código QR.';
+  return 'No se pudo abrir la cámara. Usa un lector externo o registra una excepción por RUT desde Inicio.';
 }
 
 export function squareRegion(width, height) {
